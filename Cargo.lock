@@ -2509,6 +2509,7 @@ dependencies = [
  "image",
  "native-tls",
  "pavao",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "ssh2",

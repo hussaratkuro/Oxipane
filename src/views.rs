@@ -3,6 +3,7 @@
 //! palette and toasts). Views move the cursor and marks themselves and
 //! record everything else as an `Intent`.
 
+use crate::apps::Launcher;
 use crate::app::{places, App, Intent, Modal, PaneTab, SortKey};
 use crate::fs::{self, ConnConfig, Entry, Fs, Op};
 use crate::theme::Palette;
@@ -13,6 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const ROW_H: f32 = 24.0;
+const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
 /// The same fonts as Oxitrunk: Noto Sans for the UI, JetBrains Mono for
 /// text, a medium weight for headings, and the Nerd Font for icons.
@@ -187,6 +189,23 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
         if i.consume_key(Modifiers::COMMAND, Key::Num0) {
             out.push(Intent::Zoom(0.0));
         }
+        // Tabs, all on the main keys and also while typing in a field:
+        // Ctrl+1…9 picks one, Ctrl+(Shift+)Tab steps.
+        if !modal && app.viewer.is_none() {
+            let s = app.side;
+            let (at, tabs) = (app.panes[s].active, app.panes[s].tabs.len());
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab) {
+                out.push(Intent::SwitchTab(s, (at + tabs - 1) % tabs));
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Tab) {
+                out.push(Intent::SwitchTab(s, (at + 1) % tabs));
+            }
+            for (t, key) in DIGITS.into_iter().enumerate() {
+                if i.consume_key(Modifiers::COMMAND, key) {
+                    out.push(Intent::SwitchTab(s, t));
+                }
+            }
+        }
         if modal || typing {
             return;
         }
@@ -198,6 +217,14 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
         }
         let s = app.side;
         let keys: &[(Modifiers, Key, Intent)] = &[
+            // Before the plain keys, which would match with Alt held too.
+            (Modifiers::ALT, Key::F5, Intent::Pack),
+            (Modifiers::ALT, Key::F6, Intent::Unpack),
+            (Modifiers::ALT, Key::F7, Intent::Search),
+            (Modifiers::COMMAND, Key::F3, Intent::Sort(s, SortKey::Name)),
+            (Modifiers::COMMAND, Key::F4, Intent::Sort(s, SortKey::Ext)),
+            (Modifiers::COMMAND, Key::F5, Intent::Sort(s, SortKey::Date)),
+            (Modifiers::COMMAND, Key::F6, Intent::Sort(s, SortKey::Size)),
             (Modifiers::NONE, Key::F3, Intent::View),
             (Modifiers::NONE, Key::F4, Intent::Edit),
             (Modifiers::NONE, Key::F5, Intent::Transfer(Op::Copy)),
@@ -205,11 +232,15 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
             (Modifiers::NONE, Key::F2, Intent::Rename),
             (Modifiers::NONE, Key::F6, Intent::Transfer(Op::Move)),
             (Modifiers::NONE, Key::F7, Intent::NewFolder),
-            (Modifiers::ALT, Key::F7, Intent::Search),
             (Modifiers::NONE, Key::F8, Intent::Delete),
+            (Modifiers::NONE, Key::F9, Intent::Terminal),
             (Modifiers::NONE, Key::Delete, Intent::Delete),
             (Modifiers::NONE, Key::Enter, Intent::Open(s)),
             (Modifiers::ALT, Key::ArrowLeft, Intent::Back(s)),
+            (Modifiers::COMMAND, Key::ArrowLeft, Intent::ShowIn(0)),
+            (Modifiers::COMMAND, Key::ArrowRight, Intent::ShowIn(1)),
+            (Modifiers::COMMAND, Key::O, Intent::OpenWith),
+            (Modifiers::COMMAND, Key::M, Intent::Merge),
             (Modifiers::COMMAND, Key::R, Intent::Refresh),
             (Modifiers::COMMAND, Key::H, Intent::ToggleHidden),
             (Modifiers::COMMAND, Key::U, Intent::Swap),
@@ -226,10 +257,6 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
         }
         if i.consume_key(Modifiers::NONE, Key::Tab) {
             app.side = 1 - app.side;
-        }
-        if i.consume_key(Modifiers::COMMAND, Key::Tab) {
-            let p = &mut app.panes[s];
-            p.active = (p.active + 1) % p.tabs.len();
         }
         if i.consume_key(Modifiers::COMMAND, Key::L) {
             let t = app.panes[s].tab_mut();
@@ -447,7 +474,7 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         if tool(ui, "\u{f0ec}", "Swap", true, None, pal, "Swap the panels (Ctrl+U)") {
             out.push(Intent::Swap);
         }
-        if tool(ui, ">_", "Terminal", !remote, None, pal, "Open a terminal in this folder") {
+        if tool(ui, ">_", "Terminal", !remote, None, pal, "Open a terminal in this folder (F9)") {
             out.push(Intent::Terminal);
         }
     });
@@ -518,9 +545,10 @@ fn pane(app: &mut App, k: usize, ui: &mut Ui, pal: &Palette, out: &mut Vec<Inten
             } else if resp.middle_clicked() {
                 out.push(Intent::CloseTab(k, t));
             }
+            let key = if t < DIGITS.len() { format!("  (Ctrl+{})", t + 1) } else { String::new() };
             resp.on_hover_text(match &tab.fs {
-                Fs::Local => tab.dir.clone(),
-                Fs::Remote(r) => format!("{}{}", r.cfg.url(), tab.dir),
+                Fs::Local => format!("{}{key}", tab.dir),
+                Fs::Remote(r) => format!("{}{}{key}", r.cfg.url(), tab.dir),
             });
         }
         if ui.add(egui::Button::new(RichText::new("\u{f067}").size(12.0).color(pal.overlay1)).frame(false)).on_hover_text("New tab (Ctrl+T)").clicked() {
@@ -620,6 +648,12 @@ fn pane(app: &mut App, k: usize, ui: &mut Ui, pal: &Palette, out: &mut Vec<Inten
         } else {
             hp.text(Pos2::new(x0 + 6.0, r.center().y), Align2::LEFT_CENTER, txt, medium(11.5), c);
         }
+        let resp = resp.on_hover_text(match key {
+            SortKey::Name => "Sort by name (Ctrl+F3)",
+            SortKey::Ext => "Sort by extension (Ctrl+F4)",
+            SortKey::Date => "Sort by date modified (Ctrl+F5)",
+            SortKey::Size => "Sort by size (Ctrl+F6)",
+        });
         if resp.clicked() {
             out.push(Intent::Sort(k, key));
         }
@@ -714,7 +748,7 @@ fn pane(app: &mut App, k: usize, ui: &mut Ui, pal: &Palette, out: &mut Vec<Inten
         }
     });
 
-    // Footer: what's here, what's marked, and the quick filter.
+    // Footer: what's here, what's marked, the quick filter and the free space.
     let foot = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - footer_h), vec2(rect.width(), footer_h));
     let fp = ui.painter_at(foot);
     fp.line_segment([foot.left_top() + vec2(6.0, 0.0), foot.right_top() - vec2(6.0, 0.0)], Stroke::new(1.0, pal.surface0));
@@ -729,7 +763,12 @@ fn pane(app: &mut App, k: usize, ui: &mut Ui, pal: &Palette, out: &mut Vec<Inten
         format!("{} of {} marked · {} of {}", m.len(), dirs + files.len(), fs::human(msize), fs::human(total))
     };
     fp.text(Pos2::new(foot.left() + 12.0, foot.center().y), Align2::LEFT_CENTER, text, prop(11.5), if m.is_empty() { pal.subtext0 } else { pal.peach });
-    let right = Pos2::new(foot.right() - 12.0, foot.center().y);
+    let mut right = Pos2::new(foot.right() - 12.0, foot.center().y);
+    if let Some((free, total)) = tab.space {
+        // Narrow panels leave out the disk's size.
+        let t = if foot.width() > 560.0 { format!("\u{f0a0} {} free of {}", fs::human(free), fs::human(total)) } else { format!("\u{f0a0} {} free", fs::human(free)) };
+        right.x = fp.text(right, Align2::RIGHT_CENTER, t, medium(11.5), pal.text).left() - 14.0;
+    }
     if !tab.filter.is_empty() {
         let t = format!("\u{f0b0} {}   Esc clears", tab.filter);
         let galley = fp.layout_no_wrap(t, medium(11.5), pal.on_accent);
@@ -816,10 +855,16 @@ fn entry_menu(ui: &mut Ui, k: usize, e: &Entry, out: &mut Vec<Intent>) {
         if ui.button("\u{f062}  Up one folder").clicked() {
             out.push(Intent::Up(k));
         }
+        if ui.button("\u{f126}  Compare both panels' folders with Oximerge (Ctrl+M)").clicked() {
+            out.push(Intent::Merge);
+        }
         return;
     }
     if ui.button(if e.is_dir { "\u{f07c}  Open" } else { "\u{f08e}  Open with its app" }).clicked() {
         out.push(Intent::Open(k));
+    }
+    if !e.is_dir && ui.button("\u{f08e}  Open with… / set default (Ctrl+O)").clicked() {
+        out.push(Intent::OpenWith);
     }
     if !e.is_dir && ui.button("\u{f06e}  View (F3)").clicked() {
         out.push(Intent::View);
@@ -834,6 +879,15 @@ fn entry_menu(ui: &mut Ui, k: usize, e: &Entry, out: &mut Vec<Intent>) {
     }
     if ui.button("\u{f0c4}  Move to other panel (F6)").clicked() {
         out.push(Intent::Transfer(Op::Move));
+    }
+    if ui.button("\u{f126}  Compare with Oximerge (Ctrl+M)").clicked() {
+        out.push(Intent::Merge);
+    }
+    if ui.button("\u{f1c6}  Pack into an archive (Alt+F5)").clicked() {
+        out.push(Intent::Pack);
+    }
+    if !e.is_dir && fs::split_archive(&e.name).is_some() && ui.button("\u{f07c}  Unpack to other panel (Alt+F6)").clicked() {
+        out.push(Intent::Unpack);
     }
     if ui.button("\u{f040}  Rename (Shift+F6)").clicked() {
         out.push(Intent::Rename);
@@ -852,13 +906,16 @@ fn entry_menu(ui: &mut Ui, k: usize, e: &Entry, out: &mut Vec<Intent>) {
 
 /// Total Commander's function key bar.
 fn fkeys(ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
-    let keys: [(&str, &str, Intent); 9] = [
+    let keys: [(&str, &str, Intent); 12] = [
         ("F3", "View", Intent::View),
         ("F4", "Edit", Intent::Edit),
         ("F5", "Copy", Intent::Transfer(Op::Copy)),
         ("F6", "Move", Intent::Transfer(Op::Move)),
-        ("F7", "New folder", Intent::NewFolder),
+        ("F7", "Folder", Intent::NewFolder),
         ("F8", "Delete", Intent::Delete),
+        ("F9", "Terminal", Intent::Terminal),
+        ("Alt+F5", "Pack", Intent::Pack),
+        ("Alt+F6", "Unpack", Intent::Unpack),
         ("Alt+F7", "Find", Intent::Search),
         ("Ctrl+F", "Connect", Intent::Connections),
         ("Ctrl+D", "Hotlist", Intent::Hotlist),
@@ -1019,7 +1076,7 @@ enum ConnAction {
 fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Intent>) {
     if app.vault.is_some() {
         let n = app.conns.iter().filter(|c| !c.credential_ref.trim().is_empty()).count();
-        let (mut submit, mut skip) = (false, false);
+        let (mut submit, mut skip, mut touch) = (false, false, false);
         let then = app.vault.as_ref().and_then(|v| v.then).and_then(|(i, _)| app.conns.get(i)).map(|c| (c.label(), c.credential_ref.clone()));
         egui::Modal::new(Id::unique("vault")).show(ctx, |ui| {
             let v = app.vault.as_mut().unwrap();
@@ -1038,6 +1095,13 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
             if ui.input(|i| i.key_pressed(Key::Enter)) {
                 submit = true;
             }
+            if v.touch.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Touch the fingerprint reader, or type your master password");
+                });
+            }
             if let Some(e) = &v.error {
                 ui.colored_label(pal.red, e);
             }
@@ -1050,6 +1114,9 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
                     if ui.add(primary("Unlock", pal)).clicked() {
                         submit = true;
                     }
+                    if v.fingerprint && v.touch.is_none() && ui.button("\u{f0a6}  Use fingerprint").clicked() {
+                        touch = true;
+                    }
                     if ui.button("Not now").clicked() {
                         skip = true;
                     }
@@ -1058,6 +1125,8 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
         });
         if submit && app.vault.as_ref().is_some_and(|v| !v.password.is_empty() && !v.busy) {
             app.unlock_vault();
+        } else if touch {
+            app.touch_vault();
         }
         if skip {
             app.vault = None;
@@ -1112,6 +1181,103 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
                 ui.label(RichText::new("A full path is in the other panel's place; a plain name puts it right here under that name.").size(11.5).color(pal.overlay1));
                 ui.checkbox(overwrite, "Replace files that are already there");
                 buttons(ui, primary(verb, pal), enter, &mut result);
+            }
+            Modal::OpenWith { side, entry, choices, query, sel, always } => {
+                ui.heading("\u{f08e} Open with");
+                ui.label(RichText::new(entry.name.as_str()).color(pal.subtext0));
+                ui.add_space(4.0);
+                let r = ui.add(egui::TextEdit::singleline(query).hint_text("Find an app, or type a command").desired_width(f32::INFINITY));
+                r.request_focus();
+                if r.changed() {
+                    *sel = 0;
+                }
+                let q = query.trim().to_lowercase();
+                let mut rows: Vec<(String, &str, Launcher)> = choices
+                    .apps
+                    .iter()
+                    .filter(|a| a.name.to_lowercase().contains(&q) || (!q.is_empty() && a.exec.to_lowercase().contains(&q)))
+                    .map(|a| (a.name.clone(), if choices.current.as_ref() == Some(&a.id) { "default" } else if a.suits { "for this kind of file" } else { "" }, a.clone()))
+                    .collect();
+                // Only an installed app can be the default.
+                if !q.is_empty() && !*always {
+                    rows.push((format!("Run “{}”", query.trim()), "command", Launcher::typed(query)));
+                }
+                let (up, down) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+                if down {
+                    *sel += 1;
+                }
+                if up {
+                    *sel = sel.saturating_sub(1);
+                }
+                *sel = (*sel).min(rows.len().saturating_sub(1));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (n, (label, note, with)) in rows.into_iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                        let p = ui.painter_at(rect);
+                        if n == *sel {
+                            p.rect_filled(rect, CornerRadius::same(3), pal.mauve.gamma_multiply(0.22));
+                            if down || up {
+                                ui.scroll_to_rect(rect, None);
+                            }
+                        } else if resp.hovered() {
+                            p.rect_filled(rect, CornerRadius::same(3), pal.surface0.gamma_multiply(0.8));
+                        }
+                        p.text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, prop(13.5), pal.text);
+                        p.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, note, prop(11.5), pal.overlay1);
+                        let resp = resp.on_hover_text(&with.exec);
+                        if resp.clicked() || (enter && n == *sel) {
+                            let default = (*always || (enter && ui.input(|i| i.modifiers.command))) && !with.id.is_empty();
+                            then = Some(Intent::Launch(*side, entry.clone(), with, choices.kind.clone().filter(|_| default)));
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                match &choices.kind {
+                    Some(kind) => {
+                        ui.checkbox(always, format!("Always open this kind of file ({kind}) with it")).on_hover_text("Makes the app you pick the default (or press Ctrl+Enter on it)");
+                    }
+                    None => {
+                        ui.label(RichText::new("What kind of file this is can't be told, so it can't have a default app.").size(11.5).color(pal.overlay1));
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    result = Some(false);
+                }
+            }
+            Modal::Pack { items, dest, overwrite } => {
+                ui.heading("\u{f1c6} Pack");
+                let what = if items.len() == 1 { format!("“{}”", items[0].name) } else { format!("{} items", items.len()) };
+                ui.label(RichText::new(format!("Pack {what} into:")).color(pal.subtext0));
+                ui.add_space(4.0);
+                let r = ui.add(egui::TextEdit::singleline(dest).font(mono(13.0)).desired_width(f32::INFINITY));
+                if !ui.ctx().text_edit_focused() {
+                    r.request_focus();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let now = fs::split_archive(dest.trim()).map(|(a, x)| (a.to_string(), x));
+                    for x in fs::PACK_FORMATS {
+                        if ui.selectable_label(now.as_ref().is_some_and(|n| n.1 == x), x).clicked() {
+                            *dest = format!("{}.{x}", now.as_ref().map_or(dest.trim(), |n| n.0.as_str()));
+                        }
+                    }
+                });
+                ui.checkbox(overwrite, "Replace the archive if it's already there");
+                buttons(ui, primary("Pack", pal), enter, &mut result);
+            }
+            Modal::Unpack { items, dest, overwrite, separate } => {
+                ui.heading("\u{f07c} Unpack");
+                let what = if items.len() == 1 { format!("“{}”", items[0].name) } else { format!("{} archives", items.len()) };
+                ui.label(RichText::new(format!("Unpack {what} to:")).color(pal.subtext0));
+                ui.add_space(4.0);
+                let r = ui.add(egui::TextEdit::singleline(dest).font(mono(13.0)).desired_width(f32::INFINITY));
+                if !ui.ctx().text_edit_focused() {
+                    r.request_focus();
+                }
+                ui.checkbox(separate, "Each archive in a folder of its own");
+                ui.checkbox(overwrite, "Replace files that are already there");
+                buttons(ui, primary("Unpack", pal), enter, &mut result);
             }
             Modal::NewFolder { name } => {
                 ui.heading("\u{f07b} New folder");
@@ -1171,9 +1337,8 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
                 if up {
                     *sel = sel.saturating_sub(1);
                 }
-                let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
                 let mut pick = if enter && *sel < n { Some(*sel) } else { None };
-                for (k, key) in nums.iter().enumerate() {
+                for (k, key) in DIGITS.iter().enumerate() {
                     if k < n && ui.input(|i| i.key_pressed(*key)) {
                         pick = Some(k);
                     }
@@ -1591,4 +1756,83 @@ fn toast(app: &mut App, ctx: &egui::Context, pal: &Palette) {
                 ui.label(RichText::new(format!("{}  {text}", if *ok { "\u{f00c}" } else { "\u{f00d}" })).color(pal.text));
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_with_dialog() {
+        let dir = std::env::temp_dir().join(format!("oxipane-with-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.txt"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Some("unused.png".into()), vec![]);
+        let tab = app.panes[0].tab_mut();
+        tab.dir = dir.to_string_lossy().into_owned();
+        tab.entries = Fs::Local.list(&tab.dir).unwrap();
+        tab.refilter(false);
+        let frame = |app: &mut App, modifiers: Modifiers, events: Vec<egui::Event>| {
+            let events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 860.0)));
+            let mut out = vec![];
+            let mut full = ctx.run_ui(egui::RawInput { events, screen_rect, ..Default::default() }, |ui| out = draw(app, ui));
+            full.textures_delta.clear();
+            out.into_iter().for_each(|i| app.apply(i));
+        };
+        let press = |key, modifiers| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        frame(&mut app, Modifiers::NONE, vec![]);
+        frame(&mut app, ctrl, press(Key::O, ctrl));
+        assert!(matches!(app.modal, Some(Modal::OpenWith { .. })));
+        frame(&mut app, Modifiers::NONE, vec![]);
+        frame(&mut app, Modifiers::NONE, vec![egui::Event::Text("cp %f opened".into())]);
+        frame(&mut app, Modifiers::NONE, press(Key::Enter, Modifiers::NONE));
+        assert!(app.modal.is_none());
+        let done = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::read(dir.join("opened")).is_ok_and(|b| b == b"x")
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(done);
+    }
+
+    #[test]
+    fn tab_keys() {
+        let ctx = egui::Context::default();
+        // As for a picture: default settings, and nothing is saved.
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Some("unused.png".into()), vec![]);
+        let frame = |app: &mut App, modifiers: Modifiers, key: Option<Key>| {
+            let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+            events.extend(key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }));
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 860.0)));
+            let mut out = vec![];
+            let mut full = ctx.run_ui(egui::RawInput { events, screen_rect, ..Default::default() }, |ui| out = draw(app, ui));
+            full.textures_delta.clear();
+            out.into_iter().for_each(|i| app.apply(i));
+        };
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for typing in [false, true] {
+            app.focus_cmdline = typing;
+            frame(&mut app, Modifiers::NONE, None);
+            frame(&mut app, Modifiers::NONE, None);
+            assert_eq!(ctx.text_edit_focused(), typing);
+            while app.panes[0].tabs.len() < 3 {
+                app.apply(Intent::NewTab(0));
+            }
+            for (m, key, want) in [
+                (ctrl, Key::Num1, 0),
+                (ctrl, Key::Num2, 1),
+                (ctrl, Key::Num9, 1),
+                (ctrl, Key::Tab, 2),
+                (ctrl, Key::Tab, 0),
+                (ctrl | Modifiers::SHIFT, Key::Tab, 2),
+            ] {
+                frame(&mut app, m, Some(key));
+                assert_eq!(app.panes[0].active, want, "{key:?}, typing: {typing}");
+            }
+            assert_eq!(app.side, 0, "Ctrl+Tab stays in the panel");
+        }
+    }
 }

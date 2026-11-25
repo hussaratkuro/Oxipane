@@ -2,6 +2,7 @@
 //! The drawing lives in `views.rs`; views move the cursor and marks directly
 //! and record everything else as an `Intent`, applied after the frame.
 
+use crate::apps::{self, Choices, Launcher};
 use crate::fs::{self, ConnConfig, ConnectError, Entry, Fs, Op, Progress, Remote, Res};
 use crate::theme::{Palette, Watcher};
 use crate::vault;
@@ -53,6 +54,8 @@ pub struct PaneTab {
     pub stamp: Option<SystemTime>,
     /// Sizes of folders counted with Space (None while counting).
     pub dir_sizes: std::collections::HashMap<String, Option<u64>>,
+    /// Free and total bytes of the disk the folder is on (local folders).
+    pub space: Option<(u64, u64)>,
 }
 
 impl PaneTab {
@@ -78,6 +81,7 @@ impl PaneTab {
             shown: None,
             stamp: None,
             dir_sizes: Default::default(),
+            space: None,
         }
     }
 
@@ -92,6 +96,16 @@ impl PaneTab {
 
     pub fn current(&self) -> Option<&Entry> {
         self.view.get(self.cursor).and_then(|&k| self.entries.get(k))
+    }
+
+    /// The folder Ctrl+Left/Right shows in the other panel, and the entry to put
+    /// the cursor on there: the folder under the cursor, or a file's own folder.
+    fn transfer_target(&self) -> (String, Option<String>) {
+        match self.current() {
+            Some(e) if e.name == ".." => (fs::parent(&self.dir), Some(fs::file_name(&self.dir).to_string())),
+            Some(e) if e.is_dir => (fs::join(&self.dir, &e.name), None),
+            e => (self.dir.clone(), e.map(|e| e.name.clone())),
+        }
     }
 
     /// What an operation works on: the marked entries, else the one under the cursor.
@@ -166,6 +180,11 @@ impl Pane {
 pub enum Intent {
     /// Enter: open the folder or file under the cursor.
     Open(usize),
+    /// Ctrl+O: pick the app to open the file under the cursor with.
+    OpenWith,
+    /// Open a panel's file with the app picked, which becomes the default
+    /// for the type when there is one.
+    Launch(usize, Entry, Launcher, Option<String>),
     Up(usize),
     Back(usize),
     Go { side: usize, fs: Option<Fs>, path: String, select: Option<String> },
@@ -174,6 +193,12 @@ pub enum Intent {
     View,
     Edit,
     Transfer(Op),
+    /// Ctrl+M: compare what's selected in Oximerge.
+    Merge,
+    /// Alt+F5: pack into an archive.
+    Pack,
+    /// Alt+F6: unpack archives.
+    Unpack,
     Rename,
     NewFolder,
     Delete,
@@ -183,6 +208,8 @@ pub enum Intent {
     ToggleHidden,
     Swap,
     SameFolder,
+    /// Ctrl+Left / Ctrl+Right: show a folder in the left (0) or right (1) panel.
+    ShowIn(usize),
     Sort(usize, SortKey),
     Connect(usize),
     Connections,
@@ -202,13 +229,16 @@ pub enum Intent {
     HotlistAdd,
     /// Count how much a folder in the active panel holds.
     DirSize(usize, String),
-    /// Delete, after the person said yes.
+    /// Delete, after the user said yes.
     DeleteNow,
 }
 
 pub enum Modal {
     Confirm { title: String, body: String, then: Intent },
     Transfer { op: Op, items: Vec<Entry>, dest: String, overwrite: bool },
+    OpenWith { side: usize, entry: Entry, choices: Choices, query: String, sel: usize, always: bool },
+    Pack { items: Vec<Entry>, dest: String, overwrite: bool },
+    Unpack { items: Vec<Entry>, dest: String, overwrite: bool, separate: bool },
     NewFolder { name: String },
     Rename { old: String, name: String },
     Connections { sel: Option<usize>, edit: Option<(Option<usize>, ConnConfig)>, error: Option<String> },
@@ -226,10 +256,15 @@ pub struct Activity {
     pub at: Instant,
 }
 
+#[derive(Default)]
 pub struct VaultPrompt {
     pub password: String,
     pub error: Option<String>,
     pub busy: bool,
+    /// Oxivault takes a fingerprint.
+    pub fingerprint: bool,
+    /// Oxivault is waiting for a finger; typing the password works meanwhile.
+    pub touch: Option<vault::Waiting>,
     /// The connection to open once unlocked, and in which panel.
     pub then: Option<(usize, usize)>,
 }
@@ -261,10 +296,13 @@ struct Watched {
 enum Msg {
     Listed(u64, u64, Option<SystemTime>, Res<Vec<Entry>>),
     Vault(Result<(Vec<ConnConfig>, Vec<Option<String>>), String>, Option<(usize, usize)>),
+    /// The same, after a touch.
+    Touched(vault::Touch, Result<(Vec<ConnConfig>, Vec<Option<String>>), String>, Option<(usize, usize)>),
     Connected(usize, ConnConfig, Result<Remote, ConnectError>),
     JobDone(u64, String, String, Res<String>),
     Viewed(u64, Res<(String, bool)>),
-    Fetched(PathBuf, Fs, String, Res<()>),
+    Fetched(PathBuf, Fs, String, Option<Launcher>, Res<()>),
+    Opened(String, Res<()>),
     Uploaded(String, Res<()>),
     Ran(String, Res<String>),
     DirSize(u64, String, String, Res<u64>),
@@ -449,6 +487,7 @@ impl App {
                         }
                         tab.shown = Some(tab.dir.clone());
                         tab.stamp = stamp;
+                        tab.space = if tab.fs.is_local() { fs::disk_space(&tab.dir) } else { None };
                         tab.select = keep;
                         tab.sort(sort, asc);
                         tab.refilter(hidden);
@@ -467,6 +506,12 @@ impl App {
                             tab.error = Some(e);
                         }
                     },
+                }
+            }
+            Msg::Touched(touch, r, then) => {
+                // Called off (password typed, or prompt closed): it doesn't count.
+                if !touch.is_off() {
+                    self.handle(Msg::Vault(r, then));
                 }
             }
             Msg::Vault(Ok((cfgs, errs)), then) => {
@@ -490,6 +535,7 @@ impl App {
             }
             Msg::Vault(Err(e), _) => {
                 if let Some(v) = &mut self.vault {
+                    v.touch = None;
                     v.busy = false;
                     v.error = Some(e);
                 }
@@ -541,14 +587,26 @@ impl App {
                     }
                 }
             }
-            Msg::Fetched(local, fs, remote, r) => match r {
+            Msg::Fetched(local, fs, remote, with, r) => match r {
                 Ok(()) => {
                     let stamp = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-                    open_with_system(&local);
+                    match with {
+                        None => self.open_default(local.clone()),
+                        Some(a) => {
+                            if let Err(e) = a.open(&local) {
+                                return self.toast(format!("Couldn't start {}: {e}", a.name), false);
+                            }
+                        }
+                    }
                     self.watched.push(Watched { local, fs, remote, stamp });
                 }
                 Err(e) => self.toast(format!("Couldn't download it: {e}"), false),
             },
+            Msg::Opened(name, r) => {
+                if let Err(e) = r {
+                    self.toast(format!("Couldn't open {name}: {e}"), false);
+                }
+            }
             Msg::Uploaded(name, r) => {
                 match &r {
                     Ok(()) => self.toast(format!("Saved {name} back to the server"), true),
@@ -626,8 +684,26 @@ impl App {
                 if e.is_dir {
                     self.run(Intent::Go { side: k, fs: None, path, select: None });
                 } else {
-                    self.open_file(k, &e);
+                    self.open_file(k, &e, None);
                 }
+            }
+            Intent::OpenWith => {
+                let Some(entry) = self.tab().current().cloned().filter(|e| !e.is_dir) else {
+                    return self.toast("Put the cursor on a file to choose the app it opens with.".into(), false);
+                };
+                let tab = self.tab();
+                let path = PathBuf::from(fs::join(&tab.dir, &entry.name));
+                let choices = apps::for_file(&entry.name, Some(path.as_path()).filter(|_| tab.fs.is_local()));
+                self.modal = Some(Modal::OpenWith { side: s, entry, choices, query: String::new(), sel: 0, always: false });
+            }
+            Intent::Launch(k, e, with, kind) => {
+                if let Some(kind) = kind {
+                    match apps::set_default(&kind, &with) {
+                        Ok(()) => self.toast(format!("{} now opens this kind of file ({kind})", with.name), true),
+                        Err(err) => self.toast(format!("Couldn't make {} the default: {err}", with.name), false),
+                    }
+                }
+                self.open_file(k, &e, Some(with));
             }
             Intent::Up(k) => {
                 let tab = self.panes[k].tab();
@@ -654,6 +730,15 @@ impl App {
                 let tab = self.panes[side].tab_mut();
                 let path = if path.len() > 1 { path.trim_end_matches('/').to_string() } else { path };
                 if let Some(f) = fs {
+                    if !tab.fs.same(&f) {
+                        // Another place altogether: nothing of the old one applies.
+                        tab.back.clear();
+                        tab.marked.clear();
+                        tab.filter.clear();
+                        tab.shown = None;
+                        tab.space = None;
+                        tab.dir = path.clone();
+                    }
                     tab.fs = f;
                 }
                 if tab.dir != path {
@@ -676,7 +761,7 @@ impl App {
             Intent::View => self.view(),
             Intent::Edit => {
                 if let Some(e) = self.tab().current().cloned().filter(|e| !e.is_dir) {
-                    self.open_file(s, &e);
+                    self.open_file(s, &e, None);
                 }
             }
             Intent::Transfer(op) => {
@@ -690,6 +775,41 @@ impl App {
                     self.other().dir.clone()
                 };
                 self.modal = Some(Modal::Transfer { op, items, dest, overwrite: false });
+            }
+            Intent::Merge => {
+                let mine = self.tab().targets().len();
+                // Another server's files are left out unless they're needed.
+                if !self.tab().fs.is_local() || (mine < 2 && !self.other().fs.is_local()) {
+                    return self.toast("Oximerge compares files on this computer; copy them here first.".into(), false);
+                }
+                match merge_paths(&self.panes[s], &self.panes[1 - s], s == 0).and_then(|p| apps::oximerge(&p)) {
+                    Ok(()) => {}
+                    Err(e) => self.toast(e, false),
+                }
+            }
+            Intent::Pack | Intent::Unpack => {
+                let pack = matches!(intent, Intent::Pack);
+                if !self.tab().fs.is_local() || !self.other().fs.is_local() {
+                    return self.toast("Archives work between folders on this computer; copy the files here first.".into(), false);
+                }
+                let mut items = self.tab().targets();
+                if !pack {
+                    items.retain(|e| !e.is_dir && fs::split_archive(&e.name).is_some());
+                }
+                if items.is_empty() {
+                    return self.toast(if pack { "Put the cursor on a file, or mark some (Insert / Space)." } else { "Put the cursor on an archive, or mark some (zip, 7z, rar, tar…)." }.into(), false);
+                }
+                let dest = self.other().dir.clone();
+                self.modal = Some(if pack {
+                    let name = match &items[..] {
+                        [e] if e.ext().is_empty() => e.name.clone(),
+                        [e] => e.name[..e.name.len() - e.ext().len() - 1].to_string(),
+                        _ => Some(fs::file_name(&self.tab().dir).to_string()).filter(|n| !n.is_empty()).unwrap_or("archive".into()),
+                    };
+                    Modal::Pack { items, dest: fs::join(&dest, &format!("{name}.zip")), overwrite: false }
+                } else {
+                    Modal::Unpack { items, dest, overwrite: false, separate: false }
+                });
             }
             Intent::Rename => {
                 if let Some(e) = self.tab().current().filter(|e| e.name != "..") {
@@ -749,6 +869,14 @@ impl App {
                 let (fs, path) = (t.fs.clone(), t.dir.clone());
                 self.run(Intent::Go { side: 1 - s, fs: Some(fs), path, select: None });
             }
+            Intent::ShowIn(to) => {
+                let from = self.panes[1 - to].tab();
+                // Towards the other panel: what's under the cursor. Towards
+                // this one: the other panel's folder, like Total Commander.
+                let (path, select) = if to == s { (from.dir.clone(), None) } else { from.transfer_target() };
+                let fs = from.fs.clone();
+                self.run(Intent::Go { side: to, fs: Some(fs), path, select });
+            }
             Intent::Sort(k, key) => {
                 let p = &mut self.panes[k];
                 if p.sort == key {
@@ -771,7 +899,7 @@ impl App {
             }
             Intent::UnlockVault => {
                 if self.vault.is_none() {
-                    self.vault = Some(VaultPrompt { password: String::new(), error: None, busy: false, then: None });
+                    self.ask_vault(None);
                 }
             }
             Intent::Terminal => {
@@ -837,17 +965,27 @@ impl App {
         }
     }
 
+    /// Opens a local file with its default app, in the background.
+    fn open_default(&self, path: PathBuf) {
+        self.spawn(move || {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            Msg::Opened(name, apps::open_default(&path))
+        });
+    }
+
     /// Enter / F4 on a file: local files open with their usual app; remote
     /// ones are downloaded first and sent back whenever they're saved.
-    fn open_file(&mut self, side: usize, e: &Entry) {
+    /// `with` is the app picked for it, if one was.
+    fn open_file(&mut self, side: usize, e: &Entry, with: Option<Launcher>) {
         let tab = self.panes[side].tab();
         let path = fs::join(&tab.dir, &e.name);
         match &tab.fs {
             Fs::Local => {
                 let editor = std::env::var("OXIPANE_EDITOR").ok().filter(|v| !v.trim().is_empty());
-                let r = match editor {
-                    Some(ed) => std::process::Command::new(ed).arg(&path).spawn().map(|_| ()),
-                    None => std::process::Command::new("xdg-open").arg(&path).spawn().map(|_| ()),
+                let r = match (&with, editor) {
+                    (Some(a), _) => a.open(std::path::Path::new(&path)),
+                    (None, Some(ed)) => std::process::Command::new(ed).arg(&path).spawn().map(|_| ()).map_err(|e| e.to_string()),
+                    (None, None) => return self.open_default(PathBuf::from(path)),
                 };
                 if let Err(err) = r {
                     self.toast(format!("Couldn't open {}: {err}", e.name), false);
@@ -864,7 +1002,7 @@ impl App {
                         let mut f = std::fs::File::create(&local).map_err(|e| e.to_string())?;
                         fs.read_into(&path, &mut f)
                     });
-                    Msg::Fetched(local, fs, path, r)
+                    Msg::Fetched(local, fs, path, with, r)
                 });
             }
         }
@@ -930,7 +1068,7 @@ impl App {
         let Some(cfg) = self.conns.get(i).cloned() else { return };
         if !cfg.credential_ref.trim().is_empty() && cfg.password.is_empty() {
             // Its password is in Oxivault: unlock it first, as in Oxitrunk.
-            self.vault = Some(VaultPrompt { password: String::new(), error: None, busy: false, then: Some((i, side)) });
+            self.ask_vault(Some((i, side)));
             return;
         }
         self.connect_cfg(cfg, side, false);
@@ -945,14 +1083,39 @@ impl App {
         });
     }
 
-    pub fn unlock_vault(&mut self) {
+    /// Opens the prompt, waiting for a finger at once when Oxivault takes one.
+    fn ask_vault(&mut self, then: Option<(usize, usize)>) {
+        // The old prompt's touch is called off before a new one starts.
+        self.vault = None;
+        self.vault = Some(VaultPrompt { fingerprint: vault::fingerprint_on(), then, ..Default::default() });
+        self.touch_vault();
+    }
+
+    pub fn touch_vault(&mut self) {
         let Some(v) = &mut self.vault else { return };
-        v.busy = true;
+        if !v.fingerprint || v.busy || v.touch.is_some() {
+            return;
+        }
         v.error = None;
-        let master = std::mem::take(&mut v.password);
+        let touch = vault::Touch::default();
+        v.touch = Some(vault::Waiting(touch.clone()));
         let then = v.then;
         let mut cfgs = self.conns.clone();
-        self.spawn(move || Msg::Vault(vault::resolve(&mut cfgs, &master).map(|e| (cfgs, e)), then));
+        self.spawn(move || {
+            let r = vault::resolve(&mut cfgs, &vault::Key::Finger(touch.clone())).map(|e| (cfgs, e));
+            Msg::Touched(touch, r, then)
+        });
+    }
+
+    pub fn unlock_vault(&mut self) {
+        let Some(v) = &mut self.vault else { return };
+        v.touch = None;
+        v.busy = true;
+        v.error = None;
+        let key = vault::Key::Master(std::mem::take(&mut v.password));
+        let then = v.then;
+        let mut cfgs = self.conns.clone();
+        self.spawn(move || Msg::Vault(vault::resolve(&mut cfgs, &key).map(|e| (cfgs, e)), then));
     }
 
     fn run_command(&mut self) {
@@ -1022,6 +1185,18 @@ impl App {
                 self.job(title, place, move |p| fs::transfer(op, &src, &sdir, &items, &dfs, &dest, overwrite, p));
                 self.panes[self.side].tab_mut().marked.clear();
             }
+            Modal::Pack { items, dest, overwrite } => {
+                let dir = self.tab().dir.clone();
+                let dest = local_path(&dir, &dest);
+                self.job(format!("Pack {} item(s)", items.len()), dest.clone(), move |p| fs::pack(&dir, &items, &dest, overwrite, p));
+                self.panes[self.side].tab_mut().marked.clear();
+            }
+            Modal::Unpack { items, dest, overwrite, separate } => {
+                let dir = self.tab().dir.clone();
+                let dest = local_path(&dir, &dest);
+                self.job(format!("Unpack {} archive(s)", items.len()), dest.clone(), move |p| fs::unpack(&dir, &items, &dest, overwrite, separate, p));
+                self.panes[self.side].tab_mut().marked.clear();
+            }
             Modal::NewFolder { name } => {
                 let name = name.trim().to_string();
                 if name.is_empty() {
@@ -1069,7 +1244,7 @@ impl App {
                 self.connect_cfg(cfg, side, false);
             }
             Modal::TrustHost { cfg, side, .. } => self.connect_cfg(cfg, side, true),
-            Modal::Connections { .. } | Modal::Search { .. } | Modal::Hotlist { .. } => {}
+            Modal::OpenWith { .. } | Modal::Connections { .. } | Modal::Search { .. } | Modal::Hotlist { .. } => {}
         }
     }
 
@@ -1126,8 +1301,16 @@ impl App {
         let mut v: Vec<(String, Intent)> = vec![
             ("View file (F3)".into(), Intent::View),
             ("Edit / open file (F4)".into(), Intent::Edit),
+            ("Open with… / set the default app (Ctrl+O)".into(), Intent::OpenWith),
             ("Copy to the other panel (F5)".into(), Intent::Transfer(Op::Copy)),
             ("Move to the other panel (F6)".into(), Intent::Transfer(Op::Move)),
+            ("Compare with Oximerge (Ctrl+M)".into(), Intent::Merge),
+            ("Pack into an archive (Alt+F5)".into(), Intent::Pack),
+            ("Unpack archive (Alt+F6)".into(), Intent::Unpack),
+            ("Sort by name (Ctrl+F3)".into(), Intent::Sort(self.side, SortKey::Name)),
+            ("Sort by extension (Ctrl+F4)".into(), Intent::Sort(self.side, SortKey::Ext)),
+            ("Sort by date modified (Ctrl+F5)".into(), Intent::Sort(self.side, SortKey::Date)),
+            ("Sort by size (Ctrl+F6)".into(), Intent::Sort(self.side, SortKey::Size)),
             ("Rename (Shift+F6)".into(), Intent::Rename),
             ("New folder (F7)".into(), Intent::NewFolder),
             ("Delete (F8)".into(), Intent::Delete),
@@ -1138,11 +1321,15 @@ impl App {
             (if self.show_hidden { "Hide hidden files (Ctrl+H)" } else { "Show hidden files (Ctrl+H)" }.into(), Intent::ToggleHidden),
             ("Swap panels (Ctrl+U)".into(), Intent::Swap),
             ("Same folder in the other panel".into(), Intent::SameFolder),
+            ("Show in the left panel (Ctrl+Left)".into(), Intent::ShowIn(0)),
+            ("Show in the right panel (Ctrl+Right)".into(), Intent::ShowIn(1)),
             ("New tab (Ctrl+T)".into(), Intent::NewTab(self.side)),
+            ("Next tab (Ctrl+Tab)".into(), Intent::SwitchTab(self.side, (self.panes[self.side].active + 1) % self.panes[self.side].tabs.len())),
+            ("Previous tab (Ctrl+Shift+Tab)".into(), Intent::SwitchTab(self.side, (self.panes[self.side].active + self.panes[self.side].tabs.len() - 1) % self.panes[self.side].tabs.len())),
             ("Close tab (Ctrl+W)".into(), Intent::CloseTab(self.side, self.panes[self.side].active)),
             ("Remote connections… (Ctrl+N)".into(), Intent::Connections),
             ("Unlock Oxivault".into(), Intent::UnlockVault),
-            ("Open terminal here".into(), Intent::Terminal),
+            ("Open terminal here (F9)".into(), Intent::Terminal),
             ("Toggle activity log".into(), Intent::ToggleActivity),
             ("Copy folder path".into(), Intent::Copy(self.tab().dir.clone())),
             ("Zoom in (Ctrl +)".into(), Intent::Zoom(0.1)),
@@ -1190,7 +1377,10 @@ impl App {
         self.last_folder_poll = Instant::now();
         for s in 0..2 {
             let a = self.panes[s].active;
-            let t = &self.panes[s].tabs[a];
+            let t = &mut self.panes[s].tabs[a];
+            if t.fs.is_local() {
+                t.space = fs::disk_space(&t.dir);
+            }
             if t.fs.is_local() && !t.loading && t.shown.as_deref() == Some(t.dir.as_str()) && folder_stamp(&t.dir) != t.stamp {
                 self.load(s, a);
             }
@@ -1246,6 +1436,46 @@ pub fn save_hotlist(list: &[(String, String)]) -> Res<()> {
     std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// What Ctrl+M compares, left first: two or three things selected in the active
+/// panel, or one here and what's marked, has the same name or is under the
+/// cursor in the other panel. On "..", the two panels' folders.
+fn merge_paths(here: &Pane, there: &Pane, here_is_left: bool) -> Res<Vec<String>> {
+    let (a, b) = (here.tab(), there.tab());
+    let full = |t: &PaneTab, v: Vec<Entry>| v.iter().map(|e| fs::join(&t.dir, &e.name)).collect::<Vec<_>>();
+    let mine = a.targets();
+    let paths = match &mine[..] {
+        [] | [_] => {
+            let (x, y) = match mine.first() {
+                None => (vec![a.dir.clone()], vec![b.dir.clone()]),
+                Some(one) => {
+                    let same = b.entries.iter().find(|e| b.marked.is_empty() && e.name == one.name && a.dir != b.dir).cloned();
+                    (full(a, mine.clone()), full(b, same.map_or_else(|| b.targets(), |e| vec![e])))
+                }
+            };
+            let mut v = if here_is_left { [x, y].concat() } else { [y, x].concat() };
+            v.dedup();
+            v
+        }
+        _ => full(a, mine),
+    };
+    if paths.len() > 3 {
+        return Err("Oximerge compares two or three files or folders; mark fewer.".into());
+    }
+    Ok(paths)
+}
+
+/// A typed local path: full, from home with `~`, or from `base`.
+fn local_path(base: &str, typed: &str) -> String {
+    let t = typed.trim();
+    if t.starts_with('/') {
+        t.to_string()
+    } else if let Some(r) = t.strip_prefix("~/") {
+        crate::home().join(r).to_string_lossy().into_owned()
+    } else {
+        fs::join(base, t)
+    }
+}
+
 fn folder_stamp(dir: &str) -> Option<SystemTime> {
     std::fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
@@ -1262,10 +1492,6 @@ fn render(b: &[u8]) -> String {
         s += &format!("{:08x}  {:<48}  {txt}\n", k * 16, hex.join(" "));
     }
     s
-}
-
-pub fn open_with_system(p: &std::path::Path) {
-    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
 }
 
 /// Places for the folder menu: home, your usual folders, the top, and mounted drives.
@@ -1352,6 +1578,38 @@ mod tests {
         t.cursor = 0;
         t.marked.clear();
         assert!(t.targets().is_empty(), ".. is never a target");
+        // Ctrl+M in Oximerge.
+        let pane = |dir: &str, names: &[&str], cursor: usize, marked: &[&str]| {
+            let mut t = PaneTab::new(1, Fs::Local, dir.into());
+            t.entries = names.iter().map(|n| e(n, false, 1)).collect();
+            t.sort(SortKey::Name, true);
+            t.refilter(true);
+            t.cursor = cursor;
+            t.marked = marked.iter().map(|m| m.to_string()).collect();
+            Pane { tabs: vec![t], active: 0, sort: SortKey::Name, asc: true }
+        };
+        let (l, r) = (pane("/l", &["a", "b"], 1, &[]), pane("/r", &["a", "c"], 2, &[]));
+        assert_eq!(merge_paths(&l, &r, true).unwrap(), ["/l/a", "/r/a"], "the same name comes first");
+        assert_eq!(merge_paths(&r, &l, false).unwrap(), ["/l/a", "/r/c"], "left stays left");
+        assert_eq!(merge_paths(&l, &pane("/r", &["a", "c", "d"], 0, &["c", "d"]), true).unwrap(), ["/l/a", "/r/c", "/r/d"]);
+        assert_eq!(merge_paths(&l, &pane("/r", &["x"], 0, &[]), true).unwrap(), ["/l/a"], "Oximerge asks for the other");
+        assert_eq!(merge_paths(&l, &l, true).unwrap(), ["/l/a"], "never with itself");
+        assert_eq!(merge_paths(&pane("/l", &["a"], 0, &[]), &r, true).unwrap(), ["/l", "/r"], "on .. the folders");
+        assert_eq!(merge_paths(&pane("/l", &["a", "b", "c"], 0, &["a", "c"]), &r, true).unwrap(), ["/l/a", "/l/c"]);
+        assert!(merge_paths(&pane("/l", &["a", "b", "c", "d"], 0, &["a", "b", "c", "d"]), &r, true).is_err());
+        // Ctrl+Left/Right: "..", a folder, and a file.
+        t.dir = "/x/y".into();
+        t.filter.clear();
+        t.refilter(false);
+        t.cursor = 0;
+        assert_eq!(t.transfer_target(), ("/x".to_string(), Some("y".to_string())));
+        t.cursor = 1;
+        assert_eq!(t.transfer_target(), ("/x/y/Zed".to_string(), None));
+        t.cursor = 2;
+        assert_eq!(t.transfer_target(), ("/x/y".to_string(), Some("a.rs".to_string())));
+        let (free, total) = fs::disk_space("/").unwrap();
+        assert!(total > 0 && free <= total);
+        assert!(fs::disk_space("/no/such/folder").is_none());
         assert!(render(b"a\0b").starts_with("00000000  61 00 62"));
         let h = parse_hotlist("# c\nWork=/home/u/work\n/srv/data\n");
         assert_eq!(h, [("Work".to_string(), "/home/u/work".to_string()), ("data".to_string(), "/srv/data".to_string())]);

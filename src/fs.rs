@@ -620,7 +620,7 @@ pub fn copy_file(src: &Fs, sp: &str, dst: &Fs, dp: &str, job: &Progress) -> Res<
 
 /// Copies a file or a folder tree to `dp` (the new item's full path).
 pub fn copy_tree(src: &Fs, sp: &str, is_dir: bool, dst: &Fs, dp: &str, overwrite: bool, job: &Progress, depth: u32) -> Res<()> {
-    // A depth limit instead of tracking visited folders; 64 levels stops link loops.
+    // a depth limit instead of tracking visited folders; 64 levels stops link loops.
     if depth > 64 {
         return Err(format!("{sp}: folders nested too deep (a link loop?)"));
     }
@@ -736,6 +736,114 @@ pub fn glob_contains(pat: &str, s: &str) -> bool {
     true
 }
 
+// ── archives ────────────────────────────────────────────────────────────────
+
+/// What Alt+F5 can make.
+pub const PACK_FORMATS: [&str; 7] = ["zip", "7z", "tar.gz", "tar.xz", "tar.zst", "tar.bz2", "tar"];
+/// What else Alt+F6 can open.
+const UNPACK_ONLY: [&str; 12] = ["tgz", "txz", "tzst", "tbz2", "tbz", "rar", "jar", "cab", "iso", "cpio", "deb", "rpm"];
+
+/// "x.tar.gz" → ("x", "tar.gz"); None when it isn't an archive's name.
+pub fn split_archive(name: &str) -> Option<(&str, &'static str)> {
+    let low = name.to_ascii_lowercase();
+    PACK_FORMATS.iter().chain(&UNPACK_ONLY).find_map(|x| {
+        let stem = low.strip_suffix(x)?.strip_suffix('.')?;
+        (!stem.is_empty() && !stem.ends_with('/')).then(|| (&name[..stem.len()], *x))
+    })
+}
+
+/// Runs bsdtar (libarchive) until it ends or the job is cancelled.
+fn bsdtar(cmd: &mut std::process::Command, names: Vec<u8>, out: Option<&Path>, job: &Progress) -> Res<()> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Archives need the bsdtar program (the libarchive package); it isn't installed.".to_string(),
+        _ => format!("bsdtar: {e}"),
+    })?;
+    let (mut stdin, mut stderr) = (child.stdin.take().unwrap(), child.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&names);
+    });
+    let errors = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let status = loop {
+        if let Err(e) = job.check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        if let Some(n) = out.and_then(|p| std::fs::metadata(p).ok()) {
+            job.bytes.store(n.len(), Ordering::Relaxed);
+        }
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let e = errors.join().unwrap_or_default();
+    if e.to_lowercase().contains("passphrase") {
+        return Err("It's protected with a password, which Oxipane can't open yet.".into());
+    }
+    let e = e.lines().filter(|l| !l.contains("Error exit delayed")).take(20).collect::<Vec<_>>().join("\n");
+    Err(if e.is_empty() { format!("bsdtar: {status}") } else { e })
+}
+
+/// Packs entries of a local folder into a new archive; its name says the format.
+pub fn pack(dir: &str, items: &[Entry], dest: &str, overwrite: bool, job: &Progress) -> Res<String> {
+    let name = file_name(dest);
+    if !split_archive(name).is_some_and(|(_, x)| PACK_FORMATS.contains(&x)) {
+        return Err(format!("“{name}” has to end in one of: {}", PACK_FORMATS.map(|x| format!(".{x}")).join(" ")));
+    }
+    let to = Path::new(dest);
+    if to.is_dir() || (to.exists() && !overwrite) {
+        return Err(format!("{dest} is already there."));
+    }
+    let folder = parent(dest);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{folder}: {e}"))?;
+    // Made beside it and renamed, so a stopped job never leaves half an archive.
+    let part = join(&folder, &format!(".oxipane-{}-{name}", std::process::id()));
+    job.current(dest);
+    let names: Vec<u8> = items.iter().flat_map(|e| e.name.bytes().chain([0])).collect();
+    let mut cmd = std::process::Command::new("bsdtar");
+    cmd.current_dir(dir).args(["-a", "-c", "-f", &part, "--null", "-T", "-"]);
+    let r = bsdtar(&mut cmd, names, Some(Path::new(&part)), job).and_then(|()| std::fs::rename(&part, to).map_err(|e| format!("{dest}: {e}")));
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    Ok(format!("Packed {} item(s) into {name}", items.len()))
+}
+
+/// Unpacks local archives into a folder, each into its own when `separate`.
+pub fn unpack(dir: &str, items: &[Entry], dest: &str, overwrite: bool, separate: bool, job: &Progress) -> Res<String> {
+    for e in items {
+        let archive = join(dir, &e.name);
+        let stem = split_archive(&e.name).map_or(e.name.as_str(), |(s, _)| s);
+        let to = if separate { join(dest, stem) } else { dest.to_string() };
+        std::fs::create_dir_all(&to).map_err(|e| format!("{to}: {e}"))?;
+        job.current(&archive);
+        let mut cmd = std::process::Command::new("bsdtar");
+        // A passphrase is given so it never waits for one to be typed.
+        cmd.args(["--passphrase", "-", if overwrite { "-x" } else { "-xk" }, "-f", &archive, "-C", &to]);
+        bsdtar(&mut cmd, vec![], None, job).map_err(|m| format!("{}: {m}", e.name))?;
+        job.files.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(format!("Unpacked {} archive(s) into {dest}", items.len()))
+}
+
+/// Free and total bytes of the disk a local folder is on (None for places
+/// without storage, such as process listings).
+pub fn disk_space(dir: &str) -> Option<(u64, u64)> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    let total = s.f_blocks.saturating_mul(s.f_frsize);
+    (total > 0).then(|| (s.f_bavail.saturating_mul(s.f_frsize), total))
+}
+
 pub fn human(b: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
@@ -755,6 +863,45 @@ pub fn mode_string(m: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_and_unpack() {
+        assert_eq!(split_archive("a.b.tar.gz"), Some(("a.b", "tar.gz")));
+        assert_eq!(split_archive("É.ZIP"), Some(("É", "zip")));
+        assert!(split_archive(".zip").is_none() && split_archive("gzip").is_none() && split_archive("a.txt").is_none());
+        if std::process::Command::new("bsdtar").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("oxipane-pack-{}", std::process::id()));
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("in/sub")).unwrap();
+        // Names bsdtar would take for options or other archives.
+        std::fs::write(at("in/@x"), "one").unwrap();
+        std::fs::write(at("in/-C"), "two").unwrap();
+        std::fs::write(at("in/sub/é z"), "three").unwrap();
+        let items = Fs::Local.list(&at("in")).unwrap();
+        let job = Progress::default();
+        for x in PACK_FORMATS {
+            let file = at(&format!("out/a.{x}"));
+            pack(&at("in"), &items, &file, false, &job).unwrap();
+            assert!(pack(&at("in"), &items, &file, false, &job).is_err(), "never replaced unasked");
+            let arc = Entry { name: format!("a.{x}"), ..items[0].clone() };
+            let to = at(&format!("un-{x}"));
+            unpack(&at("out"), &[arc.clone()], &to, false, true, &job).unwrap();
+            let read = |p: &str| std::fs::read_to_string(format!("{to}/a/{p}")).unwrap();
+            assert_eq!((read("@x"), read("-C"), read("sub/é z")), ("one".into(), "two".into(), "three".into()));
+            std::fs::write(format!("{to}/a/@x"), "mine").unwrap();
+            unpack(&at("out"), &[arc.clone()], &to, false, true, &job).unwrap();
+            assert_eq!(read("@x"), "mine");
+            unpack(&at("out"), &[arc], &to, true, true, &job).unwrap();
+            assert_eq!(read("@x"), "one");
+        }
+        assert!(pack(&at("in"), &items, &at("out/a.txt"), false, &job).is_err());
+        job.cancel.store(true, Ordering::Relaxed);
+        assert!(pack(&at("in"), &items, &at("out/b.zip"), false, &job).is_err());
+        assert_eq!(std::fs::read_dir(at("out")).unwrap().count(), PACK_FORMATS.len(), "nothing half-made stays");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn connections_paths_and_local_copy() {

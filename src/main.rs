@@ -3,6 +3,7 @@
 //! SFTP/FTP passwords from Oxivault.
 
 mod app;
+mod apps;
 mod fs;
 mod theme;
 mod vault;
