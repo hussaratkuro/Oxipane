@@ -6,6 +6,7 @@ mod app;
 mod apps;
 mod fs;
 mod theme;
+mod trash;
 mod vault;
 mod views;
 

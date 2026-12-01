@@ -4,6 +4,7 @@
 //! record everything else as an `Intent`.
 
 use crate::apps::Launcher;
+use crate::trash::TrashItem;
 use crate::app::{places, App, Intent, Modal, PaneTab, SortKey};
 use crate::fs::{self, ConnConfig, Entry, Fs, Op};
 use crate::theme::Palette;
@@ -232,6 +233,8 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
             (Modifiers::NONE, Key::F2, Intent::Rename),
             (Modifiers::NONE, Key::F6, Intent::Transfer(Op::Move)),
             (Modifiers::NONE, Key::F7, Intent::NewFolder),
+            (Modifiers::SHIFT, Key::F8, Intent::DeleteForever),
+            (Modifiers::SHIFT, Key::Delete, Intent::DeleteForever),
             (Modifiers::NONE, Key::F8, Intent::Delete),
             (Modifiers::NONE, Key::F9, Intent::Terminal),
             (Modifiers::NONE, Key::Delete, Intent::Delete),
@@ -410,6 +413,9 @@ fn places_menu(ui: &mut Ui, side: usize, conns: &[ConnConfig], pal: &Palette, ou
             out.push(Intent::Go { side, fs: Some(Fs::Local), path, select: None });
         }
     }
+    if ui.button("\u{f014}  Trash").on_hover_text("Restore or delete for good what's in the trash").clicked() {
+        out.push(Intent::Trash);
+    }
     ui.separator();
     ui.label(RichText::new("SERVERS").font(medium(11.0)).color(pal.subtext1));
     for (i, c) in conns.iter().enumerate() {
@@ -459,7 +465,7 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Palette, out: &mut Vec<Intent>) {
         if tool(ui, "\u{f07b}", "Folder", true, None, pal, "New folder (F7)") {
             out.push(Intent::NewFolder);
         }
-        if tool(ui, "\u{f1f8}", "Delete", true, None, pal, "Delete (F8)") {
+        if tool(ui, "\u{f1f8}", "Delete", true, None, pal, "Move to the trash (F8); Shift+F8 deletes for good") {
             out.push(Intent::Delete);
         }
         if tool(ui, "\u{f002}", "Find", true, None, pal, "Find files below this folder (Alt+F7)") {
@@ -892,8 +898,11 @@ fn entry_menu(ui: &mut Ui, k: usize, e: &Entry, out: &mut Vec<Intent>) {
     if ui.button("\u{f040}  Rename (Shift+F6)").clicked() {
         out.push(Intent::Rename);
     }
-    if ui.button("\u{f1f8}  Delete (F8)").clicked() {
+    if ui.button("\u{f1f8}  Move to the trash (F8)").clicked() {
         out.push(Intent::Delete);
+    }
+    if ui.button(RichText::new("\u{f1f8}  Delete for good (Shift+F8)").color(Color32::from_rgb(0xe0, 0x6c, 0x75))).clicked() {
+        out.push(Intent::DeleteForever);
     }
     ui.separator();
     if ui.button("Copy name").clicked() {
@@ -1136,6 +1145,8 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
     let mut action: Option<ConnAction> = None;
     let mut search_start = false;
     let mut then: Option<Intent> = None;
+    // Done while the window stays open.
+    let mut keep: Option<Intent> = None;
     let names_here: Vec<String> = app.tab().entries.iter().map(|e| e.name.clone()).collect();
     let hotlist = app.hotlist.clone();
     let (side, here_local) = (app.side, app.tab().fs.is_local());
@@ -1144,7 +1155,11 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
     let Some(modal) = app.modal.as_mut() else { return };
     let mut result: Option<bool> = None;
     let resp = egui::Modal::new(Id::unique("modal")).show(ctx, |ui| {
-        ui.set_width(if matches!(modal, Modal::Connections { .. } | Modal::Search { .. }) { 640.0 } else { 440.0 });
+        ui.set_width(match modal {
+            Modal::Trash { .. } => 760.0,
+            Modal::Connections { .. } | Modal::Search { .. } => 640.0,
+            _ => 440.0,
+        });
         let enter = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
         let buttons = |ui: &mut Ui, ok: egui::Button<'static>, submit: bool, result: &mut Option<bool>| {
             ui.add_space(8.0);
@@ -1162,11 +1177,97 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
             ui.label(RichText::new(label).size(12.5).color(pal.subtext1));
         };
         match modal {
-            Modal::Confirm { title, body, .. } => {
+            Modal::Confirm { title, body, then } => {
                 ui.heading(title.as_str());
                 ui.add_space(6.0);
                 ui.label(body.as_str());
-                buttons(ui, egui::Button::new(RichText::new("Yes, delete").color(Color32::WHITE)).fill(pal.red), enter, &mut result);
+                let ok = if matches!(then, Intent::DeleteNow(true)) { primary("Move to the trash", pal) } else { egui::Button::new(RichText::new("Yes, delete").color(Color32::WHITE)).fill(pal.red) };
+                buttons(ui, ok, enter, &mut result);
+            }
+            Modal::Trash { items, marked, query, confirm } => {
+                ui.heading("\u{f014} Trash");
+                let Some(items) = items else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading the trash…");
+                    });
+                    if ui.button("Close").clicked() {
+                        result = Some(false);
+                    }
+                    return;
+                };
+                if let Some(doomed) = confirm.clone() {
+                    ui.label(format!("Delete {} item(s) for good? They can't be brought back.", doomed.len()));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Yes, delete for good").color(Color32::WHITE)).fill(pal.red)).clicked() {
+                            keep = Some(Intent::TrashPurge(doomed));
+                            *confirm = None;
+                        }
+                        if ui.button("No").clicked() {
+                            *confirm = None;
+                        }
+                    });
+                    return;
+                }
+                let total: u64 = items.iter().filter_map(|i| i.size).sum();
+                ui.label(RichText::new(if items.is_empty() { "The trash is empty.".to_string() } else { format!("{} item(s), {}. Click to mark them, then restore or delete them for good.", items.len(), fs::human(total)) }).color(pal.subtext0));
+                ui.add_space(4.0);
+                let r = ui.add(egui::TextEdit::singleline(query).hint_text("Filter by name or where it was").desired_width(f32::INFINITY));
+                if !ui.ctx().text_edit_focused() {
+                    r.request_focus();
+                }
+                let q = query.trim().to_lowercase();
+                let shown: Vec<usize> = (0..items.len()).filter(|&k| q.is_empty() || items[k].orig.to_string_lossy().to_lowercase().contains(&q)).collect();
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for &k in &shown {
+                        let it = &items[k];
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                        let p = ui.painter_at(rect);
+                        let on = marked.contains(&k);
+                        if on {
+                            p.rect_filled(rect, CornerRadius::same(3), pal.mauve.gamma_multiply(0.22));
+                        } else if resp.hovered() {
+                            p.rect_filled(rect, CornerRadius::same(3), pal.surface0.gamma_multiply(0.8));
+                        }
+                        let w = rect.width();
+                        let y = rect.center().y;
+                        let icon = if it.is_dir { "\u{f07b}" } else { "\u{f15b}" };
+                        p.text(Pos2::new(rect.left() + 14.0, y), Align2::CENTER_CENTER, icon, prop(12.5), if on { pal.mauve } else { pal.overlay1 });
+                        let clip = |x0: f32, x1: f32| p.with_clip_rect(Rect::from_x_y_ranges(rect.left() + x0..=rect.left() + x1, rect.y_range()));
+                        clip(26.0, w * 0.34).text(Pos2::new(rect.left() + 28.0, y), Align2::LEFT_CENTER, it.label(), medium(13.0), pal.text);
+                        let from = it.orig.parent().map(|d| home_short(&d.to_string_lossy())).unwrap_or_default();
+                        clip(w * 0.35, w - 238.0).text(Pos2::new(rect.left() + w * 0.35, y), Align2::LEFT_CENTER, from, mono(12.0), pal.subtext0);
+                        let size = it.size.map(fs::human).unwrap_or_else(|| "<DIR>".into());
+                        p.text(Pos2::new(rect.right() - 150.0, y), Align2::RIGHT_CENTER, size, mono(12.0), pal.subtext0);
+                        p.text(Pos2::new(rect.right() - 8.0, y), Align2::RIGHT_CENTER, it.deleted.replace('T', " ").chars().take(16).collect::<String>(), mono(12.0), pal.overlay1);
+                        if resp.on_hover_text(it.orig.to_string_lossy()).clicked() && !marked.remove(&k) {
+                            marked.insert(k);
+                        }
+                    }
+                });
+                // The buttons act on the marked ones.
+                let picked: Vec<TrashItem> = marked.iter().filter_map(|&k| items.get(k).cloned()).collect();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let n = picked.len();
+                    if ui.add_enabled(n > 0, primary(&format!("Restore ({n})"), pal)).on_hover_text("Put them back where they were").clicked() {
+                        keep = Some(Intent::TrashRestore(picked.clone()));
+                    }
+                    if ui.add_enabled(n > 0, egui::Button::new(RichText::new(format!("Delete for good ({n})")).color(pal.red))).clicked() {
+                        *confirm = Some(picked.clone());
+                    }
+                    if ui.add_enabled(!shown.is_empty(), egui::Button::new(if q.is_empty() { "Mark all".to_string() } else { "Mark all shown".into() })).clicked() {
+                        marked.extend(shown.iter().copied());
+                    }
+                    if ui.add_enabled(!items.is_empty(), egui::Button::new(RichText::new("Empty the trash").color(pal.red))).clicked() {
+                        *confirm = Some(items.clone());
+                    }
+                    if ui.button("Close").clicked() {
+                        result = Some(false);
+                    }
+                });
             }
             Modal::Transfer { op, items, dest, overwrite } => {
                 let verb = if *op == Op::Copy { "Copy" } else { "Move" };
@@ -1592,6 +1693,9 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
         conn_action(app, a, out);
         return;
     }
+    if let Some(it) = keep {
+        out.push(it);
+    }
     if let Some(next) = then {
         app.finish_modal(false);
         out.push(next);
@@ -1772,6 +1876,8 @@ mod tests {
         let tab = app.panes[0].tab_mut();
         tab.dir = dir.to_string_lossy().into_owned();
         tab.entries = Fs::Local.list(&tab.dir).unwrap();
+        // The start-up listing of the home folder must not land here.
+        tab.req = u64::MAX;
         tab.refilter(false);
         let frame = |app: &mut App, modifiers: Modifiers, events: Vec<egui::Event>| {
             let events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();

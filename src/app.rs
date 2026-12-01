@@ -5,6 +5,7 @@
 use crate::apps::{self, Choices, Launcher};
 use crate::fs::{self, ConnConfig, ConnectError, Entry, Fs, Op, Progress, Remote, Res};
 use crate::theme::{Palette, Watcher};
+use crate::trash::{self, TrashItem};
 use crate::vault;
 use eframe::egui;
 use std::collections::BTreeSet;
@@ -201,7 +202,14 @@ pub enum Intent {
     Unpack,
     Rename,
     NewFolder,
+    /// F8: to the trash here, for good on a server.
     Delete,
+    /// Shift+F8 / Shift+Delete: for good.
+    DeleteForever,
+    /// The trash: what's in it, to restore or delete for good.
+    Trash,
+    TrashRestore(Vec<TrashItem>),
+    TrashPurge(Vec<TrashItem>),
     NewTab(usize),
     CloseTab(usize, usize),
     SwitchTab(usize, usize),
@@ -229,13 +237,15 @@ pub enum Intent {
     HotlistAdd,
     /// Count how much a folder in the active panel holds.
     DirSize(usize, String),
-    /// Delete, after the user said yes.
-    DeleteNow,
+    /// Delete, after the user said yes: to the trash when true.
+    DeleteNow(bool),
 }
 
 pub enum Modal {
     Confirm { title: String, body: String, then: Intent },
     Transfer { op: Op, items: Vec<Entry>, dest: String, overwrite: bool },
+    /// None while it's being read.
+    Trash { items: Option<Vec<TrashItem>>, marked: BTreeSet<usize>, query: String, confirm: Option<Vec<TrashItem>> },
     OpenWith { side: usize, entry: Entry, choices: Choices, query: String, sel: usize, always: bool },
     Pack { items: Vec<Entry>, dest: String, overwrite: bool },
     Unpack { items: Vec<Entry>, dest: String, overwrite: bool, separate: bool },
@@ -303,6 +313,7 @@ enum Msg {
     Viewed(u64, Res<(String, bool)>),
     Fetched(PathBuf, Fs, String, Option<Launcher>, Res<()>),
     Opened(String, Res<()>),
+    TrashListed(Vec<TrashItem>),
     Uploaded(String, Res<()>),
     Ran(String, Res<String>),
     DirSize(u64, String, String, Res<u64>),
@@ -577,6 +588,9 @@ impl App {
                 self.log(&title, place, ok, out);
                 self.toast(if ok { first } else { format!("{title} stopped: {first}") }, ok);
                 self.reload_all();
+                if matches!(self.modal, Some(Modal::Trash { .. })) {
+                    self.read_trash();
+                }
             }
             Msg::Viewed(req, r) => {
                 if let Some(v) = self.viewer.as_mut().filter(|v| v.req == req) {
@@ -602,6 +616,13 @@ impl App {
                 }
                 Err(e) => self.toast(format!("Couldn't download it: {e}"), false),
             },
+            Msg::TrashListed(list) => {
+                if let Some(Modal::Trash { items, marked, confirm, .. }) = &mut self.modal {
+                    *items = Some(list);
+                    marked.clear();
+                    *confirm = None;
+                }
+            }
             Msg::Opened(name, r) => {
                 if let Err(e) = r {
                     self.toast(format!("Couldn't open {name}: {e}"), false);
@@ -654,15 +675,22 @@ impl App {
 
     pub fn apply(&mut self, intent: Intent) {
         // Destructive things ask first.
-        if let Intent::Delete = intent {
+        if let Intent::Delete | Intent::DeleteForever = intent {
             let items = self.tab().targets();
             if items.is_empty() {
                 return;
             }
+            let to_trash = matches!(intent, Intent::Delete) && self.tab().fs.is_local();
             let list = items.iter().take(12).map(|e| format!("  {}{}", e.name, if e.is_dir { "/" } else { "" })).collect::<Vec<_>>().join("\n");
             let more = if items.len() > 12 { format!("\n  … and {} more", items.len() - 12) } else { String::new() };
-            let place = if self.tab().fs.is_local() { "They're deleted for good, not moved to a trash folder.".to_string() } else { "They're deleted on the server.".into() };
-            self.modal = Some(Modal::Confirm { title: "Delete".into(), body: format!("Delete {} item(s)? {place}\n\n{list}{more}", items.len()), then: Intent::DeleteNow });
+            let (title, body) = if to_trash {
+                ("Move to the trash", format!("Move {} item(s) to the trash? You can restore them from there (the trash is in the places menu).", items.len()))
+            } else if self.tab().fs.is_local() {
+                ("Delete for good", format!("Delete {} item(s) for good? They don't go to the trash and can't be brought back.", items.len()))
+            } else {
+                ("Delete", format!("Delete {} item(s) on the server? Servers have no trash, so they can't be brought back.", items.len()))
+            };
+            self.modal = Some(Modal::Confirm { title: title.into(), body: format!("{body}\n\n{list}{more}"), then: Intent::DeleteNow(to_trash) });
             return;
         }
         self.run(intent);
@@ -671,7 +699,35 @@ impl App {
     fn run(&mut self, intent: Intent) {
         let s = self.side;
         match intent {
-            Intent::DeleteNow => self.delete(),
+            Intent::DeleteNow(to_trash) => self.delete(to_trash),
+            Intent::Trash => {
+                self.modal = Some(Modal::Trash { items: None, marked: BTreeSet::new(), query: String::new(), confirm: None });
+                self.read_trash();
+            }
+            Intent::TrashRestore(items) => {
+                self.job(format!("Restore {} item(s)", items.len()), "the trash".into(), move |p| {
+                    let mut failed = vec![];
+                    for i in &items {
+                        p.check()?;
+                        p.current(&i.orig.to_string_lossy());
+                        if let Err(e) = trash::restore(i) {
+                            failed.push(e);
+                        }
+                    }
+                    match failed.len() {
+                        0 => Ok(format!("Restored {} item(s)", items.len())),
+                        n => Err(format!("{n} of {} couldn't be restored:\n{}", items.len(), failed.join("\n"))),
+                    }
+                });
+            }
+            Intent::TrashPurge(items) => {
+                self.job(format!("Delete {} item(s) for good", items.len()), "the trash".into(), move |p| {
+                    for i in &items {
+                        trash::purge(i, p)?;
+                    }
+                    Ok(format!("Deleted {} item(s) from the trash for good", items.len()))
+                });
+            }
             Intent::Activate(k) => self.side = k,
             Intent::Open(k) => {
                 self.side = k;
@@ -817,7 +873,7 @@ impl App {
                 }
             }
             Intent::NewFolder => self.modal = Some(Modal::NewFolder { name: String::new() }),
-            Intent::Delete => self.apply(Intent::Delete),
+            Intent::Delete | Intent::DeleteForever => self.apply(intent),
             Intent::NewTab(k) => {
                 let t = self.panes[k].tab();
                 let (fs, dir) = (t.fs.clone(), t.dir.clone());
@@ -1040,10 +1096,21 @@ impl App {
         });
     }
 
-    fn delete(&mut self) {
+    /// Reads the trash in the background for its window.
+    fn read_trash(&self) {
+        self.spawn(|| Msg::TrashListed(trash::list()));
+    }
+
+    fn delete(&mut self, to_trash: bool) {
         let tab = self.tab();
         let items = tab.targets();
         let (fs, dir) = (tab.fs.clone(), tab.dir.clone());
+        if to_trash {
+            let paths: Vec<String> = items.iter().map(|e| fs::join(&dir, &e.name)).collect();
+            self.job(format!("Move {} item(s) to the trash", items.len()), dir, move |p| trash::put(&paths, p));
+            self.panes[self.side].tab_mut().marked.clear();
+            return;
+        }
         let title = format!("Delete {} item(s)", items.len());
         self.job(title, dir.clone(), move |p| {
             for e in &items {
@@ -1244,7 +1311,7 @@ impl App {
                 self.connect_cfg(cfg, side, false);
             }
             Modal::TrustHost { cfg, side, .. } => self.connect_cfg(cfg, side, true),
-            Modal::OpenWith { .. } | Modal::Connections { .. } | Modal::Search { .. } | Modal::Hotlist { .. } => {}
+            Modal::Trash { .. } | Modal::OpenWith { .. } | Modal::Connections { .. } | Modal::Search { .. } | Modal::Hotlist { .. } => {}
         }
     }
 
@@ -1313,7 +1380,9 @@ impl App {
             ("Sort by size (Ctrl+F6)".into(), Intent::Sort(self.side, SortKey::Size)),
             ("Rename (Shift+F6)".into(), Intent::Rename),
             ("New folder (F7)".into(), Intent::NewFolder),
-            ("Delete (F8)".into(), Intent::Delete),
+            ("Move to the trash (F8)".into(), Intent::Delete),
+            ("Delete for good (Shift+F8)".into(), Intent::DeleteForever),
+            ("Trash: restore or delete for good".into(), Intent::Trash),
             ("Find files (Alt+F7)".into(), Intent::Search),
             ("Folder hotlist (Ctrl+D)".into(), Intent::Hotlist),
             ("Add this folder to the hotlist".into(), Intent::HotlistAdd),
@@ -1516,11 +1585,18 @@ pub fn places() -> Vec<(String, String)> {
     v
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Takes in what background work has finished.
+    pub(crate) fn take_messages(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             self.handle(m);
         }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_messages();
         if self.last_poll.elapsed() >= Duration::from_secs(2) {
             self.last_poll = Instant::now();
             if self.watcher.poll() {

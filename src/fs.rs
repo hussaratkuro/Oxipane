@@ -537,7 +537,7 @@ impl Progress {
     pub fn check(&self) -> Res<()> {
         if self.cancel.load(Ordering::Relaxed) { Err("Cancelled.".into()) } else { Ok(()) }
     }
-    fn current(&self, p: &str) {
+    pub(crate) fn current(&self, p: &str) {
         if let Ok(mut n) = self.now.lock() {
             *n = p.to_string();
         }
@@ -752,12 +752,13 @@ pub fn split_archive(name: &str) -> Option<(&str, &'static str)> {
     })
 }
 
-/// Runs bsdtar (libarchive) until it ends or the job is cancelled.
-fn bsdtar(cmd: &mut std::process::Command, names: Vec<u8>, out: Option<&Path>, job: &Progress) -> Res<()> {
+/// Runs a helper program (bsdtar, gio) until it ends or the job is cancelled;
+/// `missing` says what to install when it isn't there.
+pub(crate) fn run_tool(cmd: &mut std::process::Command, names: Vec<u8>, out: Option<&Path>, job: &Progress, missing: &str) -> Res<()> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "Archives need the bsdtar program (the libarchive package); it isn't installed.".to_string(),
-        _ => format!("bsdtar: {e}"),
+        std::io::ErrorKind::NotFound => missing.to_string(),
+        _ => format!("{}: {e}", cmd.get_program().to_string_lossy()),
     })?;
     let (mut stdin, mut stderr) = (child.stdin.take().unwrap(), child.stderr.take().unwrap());
     std::thread::spawn(move || {
@@ -790,7 +791,11 @@ fn bsdtar(cmd: &mut std::process::Command, names: Vec<u8>, out: Option<&Path>, j
         return Err("It's protected with a password, which Oxipane can't open yet.".into());
     }
     let e = e.lines().filter(|l| !l.contains("Error exit delayed")).take(20).collect::<Vec<_>>().join("\n");
-    Err(if e.is_empty() { format!("bsdtar: {status}") } else { e })
+    Err(if e.is_empty() { format!("{}: {status}", cmd.get_program().to_string_lossy()) } else { e })
+}
+
+fn bsdtar(cmd: &mut std::process::Command, names: Vec<u8>, out: Option<&Path>, job: &Progress) -> Res<()> {
+    run_tool(cmd, names, out, job, "Archives need the bsdtar program (the libarchive package); it isn't installed.")
 }
 
 /// Packs entries of a local folder into a new archive; its name says the format.
