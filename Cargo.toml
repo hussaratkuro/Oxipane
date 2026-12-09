@@ -8,6 +8,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = "0.37.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 native-tls = "0.2.18"
+openssl = "0.10"
 pavao = "0.3.1"
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }

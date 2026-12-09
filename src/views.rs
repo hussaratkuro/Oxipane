@@ -219,6 +219,8 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
         let s = app.side;
         let keys: &[(Modifiers, Key, Intent)] = &[
             // Before the plain keys, which would match with Alt held too.
+            (Modifiers::ALT, Key::F1, Intent::Drives(0)),
+            (Modifiers::ALT, Key::F2, Intent::Drives(1)),
             (Modifiers::ALT, Key::F5, Intent::Pack),
             (Modifiers::ALT, Key::F6, Intent::Unpack),
             (Modifiers::ALT, Key::F7, Intent::Search),
@@ -251,6 +253,8 @@ fn keyboard(app: &mut App, ctx: &egui::Context, out: &mut Vec<Intent>) {
             (Modifiers::COMMAND, Key::W, Intent::CloseTab(s, app.panes[s].active)),
             (Modifiers::COMMAND, Key::F, Intent::Connections),
             (Modifiers::COMMAND, Key::D, Intent::Hotlist),
+            // Before Ctrl+N: a shortcut without Shift also matches with it held.
+            (Modifiers::COMMAND | Modifiers::SHIFT, Key::N, Intent::Disconnect(s)),
             (Modifiers::COMMAND, Key::N, Intent::Connections),
         ];
         for (m, k, it) in keys {
@@ -412,6 +416,9 @@ fn places_menu(ui: &mut Ui, side: usize, conns: &[ConnConfig], pal: &Palette, ou
         if ui.button(format!("{icon}  {label}")).on_hover_text(&path).clicked() {
             out.push(Intent::Go { side, fs: Some(Fs::Local), path, select: None });
         }
+    }
+    if ui.button("\u{f0a0}  Drives…").on_hover_text("Every disk and USB drive, also ones not open yet (Alt+F1 / Alt+F2)").clicked() {
+        out.push(Intent::Drives(side));
     }
     if ui.button("\u{f014}  Trash").on_hover_text("Restore or delete for good what's in the trash").clicked() {
         out.push(Intent::Trash);
@@ -585,7 +592,7 @@ fn pane(app: &mut App, k: usize, ui: &mut Ui, pal: &Palette, out: &mut Vec<Inten
         ui.add_space(4.0);
         if let Fs::Remote(rm) = &tab.fs {
             ui.label(RichText::new(format!(" {} ", rm.cfg.label())).font(medium(12.0)).color(pal.on_accent).background_color(pal.teal)).on_hover_text(rm.cfg.url());
-            if ui.add(egui::Button::new(RichText::new("\u{f127}").size(12.0).color(pal.red)).frame(false)).on_hover_text("Disconnect (closes this tab)").clicked() {
+            if ui.add(egui::Button::new(RichText::new("\u{f127}").size(12.0).color(pal.red)).frame(false)).on_hover_text("Disconnect (Ctrl+Shift+N; closes this tab)").clicked() {
                 out.push(Intent::Disconnect(k));
             }
             ui.add_space(4.0);
@@ -1420,6 +1427,85 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
                     action = Some(ConnAction::Edit(i, cfg.clone()));
                 }
             }
+            Modal::Drives { side, sel, drives } => {
+                let which = if *side == 0 { "left" } else { "right" };
+                ui.heading(format!("\u{f0a0} Drives for the {which} panel"));
+                ui.label(RichText::new("Arrows and Enter, or a number key. A drive that isn't open yet is opened first.").color(pal.subtext0));
+                ui.add_space(6.0);
+                ui.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                let n = drives.len();
+                let (up, down) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+                if down && n > 0 {
+                    *sel = (*sel + 1).min(n - 1);
+                }
+                if up {
+                    *sel = sel.saturating_sub(1);
+                }
+                let mut pick = if enter && *sel < n { Some(*sel) } else { None };
+                for (k, key) in DIGITS.iter().enumerate() {
+                    if k < n && ui.input(|i| i.key_pressed(*key)) {
+                        pick = Some(k);
+                    }
+                }
+                egui::Frame::NONE.fill(pal.crust).corner_radius(3).inner_margin(Margin::same(4)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if drives.is_empty() {
+                        ui.label(RichText::new("No drives found (this needs the lsblk program).").color(pal.overlay1));
+                    }
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        for (k, d) in drives.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                            let p = ui.painter_at(r);
+                            if k == *sel {
+                                p.rect_filled(r, CornerRadius::same(3), pal.mauve.gamma_multiply(0.24));
+                            } else if resp.hovered() {
+                                p.rect_filled(r, CornerRadius::same(3), pal.surface0);
+                            }
+                            let y = r.center().y;
+                            if k < 9 {
+                                p.text(Pos2::new(r.left() + 12.0, y), Align2::CENTER_CENTER, (k + 1).to_string(), medium(12.0), pal.mauve);
+                            }
+                            let (icon, col) = if d.removable { ("\u{f287}", pal.teal) } else { ("\u{f0a0}", pal.blue) };
+                            p.text(Pos2::new(r.left() + 30.0, y), Align2::LEFT_CENTER, icon, prop(13.0), if d.mount.is_some() { col } else { pal.overlay0 });
+                            p.text(Pos2::new(r.left() + 50.0, y - 7.0), Align2::LEFT_CENTER, &d.name, medium(13.0), if d.mount.is_some() { pal.text } else { pal.subtext0 });
+                            let where_ = match &d.mount {
+                                Some(m) => home_short(m),
+                                None => format!("{} · not open yet", d.dev),
+                            };
+                            p.text(Pos2::new(r.left() + 50.0, y + 8.0), Align2::LEFT_CENTER, where_, mono(11.0), pal.overlay1);
+                            let size = match d.free {
+                                Some(f) => format!("{} free of {}", fs::human(f), fs::human(d.size)),
+                                None => fs::human(d.size),
+                            };
+                            p.text(Pos2::new(r.right() - 10.0, y), Align2::RIGHT_CENTER, size, prop(11.5), pal.subtext0);
+                            if resp.clicked() {
+                                pick = Some(k);
+                            }
+                        }
+                    });
+                });
+                if let Some(d) = pick.map(|k| &drives[k]) {
+                    keep = Some(Intent::Activate(*side));
+                    then = Some(match &d.mount {
+                        Some(path) => Intent::Go { side: *side, fs: Some(Fs::Local), path: path.clone(), select: None },
+                        None => Intent::Mount(*side, d.dev.clone()),
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("\u{f021}  Look again").on_hover_text("For a drive you just plugged in").clicked() {
+                        keep = Some(Intent::Drives(*side));
+                    }
+                    if ui.button("Close").clicked() {
+                        result = Some(false);
+                    }
+                });
+            }
             Modal::Hotlist { sel } => {
                 ui.heading("\u{f005} Folder hotlist");
                 ui.label(RichText::new("Your favourite folders (Ctrl+D). Arrows and Enter, or a number key.").color(pal.subtext0));
@@ -1494,11 +1580,13 @@ fn modals(app: &mut App, ctx: &egui::Context, pal: &Palette, out: &mut Vec<Inten
             }
             Modal::TrustHost { cfg, fingerprint, .. } => {
                 ui.heading("\u{f132} New server");
-                ui.label(format!("This is the first time you connect to {}. Its key fingerprint is:", cfg.host));
+                let ftps = cfg.is_ftp();
+                ui.label(if ftps { format!("{}'s certificate isn't vouched for by an authority, or names another server (usual for a NAS). Its fingerprint is:", cfg.host) } else { format!("This is the first time you connect to {}. Its key fingerprint is:", cfg.host) });
                 ui.add_space(4.0);
                 ui.label(RichText::new(fingerprint.as_str()).font(mono(13.0)).color(pal.yellow));
                 ui.add_space(4.0);
-                ui.label(RichText::new("If it matches what the server's owner told you, trust it. It's added to ~/.ssh/known_hosts, as ssh does.").size(12.0).color(pal.subtext0));
+                let kept = if ftps { "It's remembered in Oxipane's config folder (ftps_hosts.txt)." } else { "It's added to ~/.ssh/known_hosts, as ssh does." };
+                ui.label(RichText::new(format!("If it matches what the server's owner told you, trust it. {kept}")).size(12.0).color(pal.subtext0));
                 buttons(ui, primary("Trust and connect", pal), false, &mut result);
             }
             Modal::Search { query, dir, side, found, job, done, fs: sfs } => {
@@ -1918,6 +2006,10 @@ mod tests {
             full.textures_delta.clear();
             out.into_iter().for_each(|i| app.apply(i));
         };
+        frame(&mut app, Modifiers::NONE, None);
+        frame(&mut app, Modifiers::ALT, Some(Key::F2));
+        assert!(matches!(app.modal, Some(Modal::Drives { side: 1, .. })), "Alt+F2 is the right panel's drives, not rename");
+        app.modal = None;
         let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         for typing in [false, true] {
             app.focus_cmdline = typing;

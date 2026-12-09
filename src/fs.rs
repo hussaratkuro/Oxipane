@@ -175,7 +175,8 @@ pub struct Remote {
 
 /// Why a connection didn't open.
 pub enum ConnectError {
-    /// The server isn't in the user's SSH known hosts yet: its SHA256 fingerprint.
+    /// The server isn't one you trusted yet (SSH known hosts, or an FTPS certificate
+    /// no authority vouches for): its SHA256 fingerprint.
     UnknownHost(String),
     /// The server refused the username and password.
     Auth(String),
@@ -198,6 +199,31 @@ fn b64(data: &[u8]) -> String {
     s
 }
 
+/// FTPS with a certificate no authority vouches for: taken only if its fingerprint
+/// is the pinned one. With no pin yet, the first one seen becomes it, so the data
+/// connections that follow must show the same certificate.
+#[derive(Debug)]
+struct PinnedTls {
+    tls: native_tls::TlsConnector,
+    pin: Arc<Mutex<Option<String>>>,
+}
+
+impl suppaftp::TlsConnector for PinnedTls {
+    type Stream = <suppaftp::NativeTlsConnector as suppaftp::TlsConnector>::Stream;
+    fn connect(&self, domain: &str, stream: TcpStream) -> suppaftp::FtpResult<Self::Stream> {
+        let sec = |e: String| suppaftp::FtpError::SecureError(e);
+        let s = self.tls.connect(domain, stream).map_err(|e| sec(e.to_string()))?;
+        let der = s.peer_certificate().ok().flatten().and_then(|c| c.to_der().ok()).ok_or_else(|| sec("the server sent no certificate".into()))?;
+        let fp = format!("SHA256:{}", b64(&openssl::sha::sha256(&der)));
+        let mut pin = self.pin.lock().unwrap();
+        if pin.as_ref().is_some_and(|p| *p != fp) {
+            return Err(sec("the server's certificate changed since you trusted it. That can mean someone is in between; check it, and remove its line from ftps_hosts.txt in Oxipane's config folder if it's expected.".into()));
+        }
+        *pin = Some(fp);
+        Ok(s.into())
+    }
+}
+
 pub fn connect(cfg: &ConnConfig, trust_new_host: bool) -> Result<Remote, ConnectError> {
     let other = |e: &dyn std::fmt::Display| ConnectError::Other(e.to_string());
     let addr = (cfg.host.as_str(), cfg.port()).to_socket_addrs().map_err(|e| other(&format!("{}: {e}", cfg.host)))?.next().ok_or_else(|| other(&"no address"))?;
@@ -207,9 +233,34 @@ pub fn connect(cfg: &ConnConfig, trust_new_host: bool) -> Result<Remote, Connect
     if cfg.is_ftp() {
         let mut ftp = suppaftp::NativeTlsFtpStream::connect_timeout(addr, Duration::from_secs(15)).map_err(|e| other(&e))?;
         if cfg.protocol == "ftps" {
-            // Explicit FTPS (AUTH TLS); the server's certificate is checked like a browser does.
-            let tls = native_tls::TlsConnector::new().map_err(|e| other(&e))?;
-            ftp = ftp.into_secure(suppaftp::NativeTlsConnector::from(tls), &cfg.host).map_err(|e| other(&format!("TLS: {e}")))?;
+            // Explicit FTPS (AUTH TLS). A certificate an authority vouches for is taken like a browser
+            // does; any other (a NAS's own, or one named differently) goes by fingerprint, like ssh.
+            let strict = native_tls::TlsConnector::new().map_err(|e| other(&e))?;
+            ftp = match ftp.into_secure(suppaftp::NativeTlsConnector::from(strict), &cfg.host) {
+                Ok(f) => f,
+                Err(_) => {
+                    let id = format!("{}:{} ", cfg.host, cfg.port());
+                    let file = crate::config_file("ftps_hosts.txt");
+                    let known = std::fs::read_to_string(&file).unwrap_or_default();
+                    let pinned = known.lines().find_map(|l| l.strip_prefix(&id).map(str::to_string));
+                    let pin = Arc::new(Mutex::new(pinned.clone()));
+                    let tls = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true).build().map_err(|e| other(&e))?;
+                    let plain = suppaftp::NativeTlsFtpStream::connect_timeout(addr, Duration::from_secs(15)).map_err(|e| other(&e))?;
+                    let f = plain.into_secure(PinnedTls { tls, pin: pin.clone() }, &cfg.host).map_err(|e| other(&format!("TLS: {e}")))?;
+                    if pinned.is_none() {
+                        // Nothing was sent to the server yet: the login waits for your word.
+                        let fp = pin.lock().unwrap().clone().unwrap_or_default();
+                        if !trust_new_host {
+                            return Err(ConnectError::UnknownHost(fp));
+                        }
+                        if let Some(d) = file.parent() {
+                            let _ = std::fs::create_dir_all(d);
+                        }
+                        std::fs::write(&file, format!("{known}{id}{fp}\n")).map_err(|e| other(&format!("{}: {e}", file.display())))?;
+                    }
+                    f
+                }
+            };
         }
         let user = if cfg.username.is_empty() { "anonymous" } else { cfg.username.as_str() };
         ftp.login(user, cfg.password.as_str()).map_err(|e| ConnectError::Auth(e.to_string()))?;
@@ -314,6 +365,17 @@ impl Fs {
     fn with<T>(&self, f: impl FnOnce(&mut Conn) -> Res<T>) -> Res<T> {
         let Fs::Remote(r) = self else { unreachable!() };
         let mut c = r.conn.lock().map_err(|_| "connection lost".to_string())?;
+        // FTP servers hang up on an idle login: ask first, and sign in again if nobody answers.
+        // One NOOP per operation; remember the last use and skip it when recent if that ever shows.
+        if let Conn::Ftp(ftp) = &mut *c
+            && ftp.noop().is_err()
+        {
+            let again = connect(&r.cfg, false).map_err(|e| match e {
+                ConnectError::Auth(e) | ConnectError::Other(e) => format!("{} hung up, and signing in again failed: {e}", r.cfg.host),
+                ConnectError::UnknownHost(_) => format!("{} hung up, and now shows a certificate you haven't trusted. Connect again to check it.", r.cfg.host),
+            })?;
+            *c = again.conn.into_inner().map_err(|_| "connection lost".to_string())?;
+        }
         f(&mut c)
     }
 
@@ -849,6 +911,72 @@ pub fn disk_space(dir: &str) -> Option<(u64, u64)> {
     (total > 0).then(|| (s.f_bavail.saturating_mul(s.f_frsize), total))
 }
 
+/// A disk or partition with files on it: the drive list (Alt+F1 / Alt+F2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drive {
+    pub dev: String,
+    pub name: String,
+    /// Where its files are; None until it's opened (mounted).
+    pub mount: Option<String>,
+    pub size: u64,
+    /// USB sticks, card readers and other plug-in disks.
+    pub removable: bool,
+    pub free: Option<u64>,
+}
+
+/// The drives `lsblk -J -l -b` describes: ones with files on them, not swap,
+/// encrypted containers or boot partitions.
+pub fn parse_drives(json: &str) -> Vec<Drive> {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let skip = ["swap", "crypto_LUKS", "LVM2_member", "linux_raid_member", "zfs_member", "squashfs"];
+    let num = |x: &serde_json::Value| x.as_u64().or_else(|| x.as_str()?.parse().ok());
+    let yes = |x: &serde_json::Value| x.as_bool().or_else(|| x.as_str().map(|s| s == "1")).unwrap_or(false);
+    let mut out = vec![];
+    for d in v["blockdevices"].as_array().into_iter().flatten() {
+        let (Some(dev), Some(fstype)) = (d["path"].as_str(), d["fstype"].as_str()) else { continue };
+        if skip.contains(&fstype) || d["type"] == "loop" {
+            continue;
+        }
+        // One disk can show up in several places (btrfs subvolumes): the shortest is its top.
+        let mount = d["mountpoints"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).filter(|m| m.starts_with('/')).min_by_key(|m| m.len()).map(String::from);
+        if mount.as_deref().is_some_and(|m| m.starts_with("/boot") || m == "/efi") {
+            continue;
+        }
+        let name = match (mount.as_deref(), d["label"].as_str().filter(|l| !l.is_empty())) {
+            (Some("/"), _) => "System".to_string(),
+            (_, Some(l)) => l.to_string(),
+            _ => file_name(dev).to_string(),
+        };
+        out.push(Drive { dev: dev.into(), name, mount, size: num(&d["size"]).unwrap_or(0), removable: yes(&d["hotplug"]) || yes(&d["rm"]), free: None });
+    }
+    out
+}
+
+/// The drives on this computer, open ones first.
+pub fn drives() -> Vec<Drive> {
+    let out = std::process::Command::new("lsblk").args(["-J", "-l", "-b", "-o", "PATH,LABEL,SIZE,FSTYPE,MOUNTPOINTS,RM,HOTPLUG,TYPE"]).output();
+    let mut v = out.map(|o| parse_drives(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+    for d in &mut v {
+        d.free = d.mount.as_deref().and_then(disk_space).map(|(f, _)| f);
+    }
+    v.sort_by_key(|d| (d.mount.is_none(), d.mount.as_deref() != Some("/"), !d.removable));
+    v
+}
+
+/// Opens (mounts) a drive the way the desktop does, and says where its files are.
+pub fn mount(dev: &str) -> Res<String> {
+    let out = std::process::Command::new("udisksctl")
+        .args(["mount", "-b", dev])
+        .output()
+        .map_err(|_| "Opening a drive needs the udisksctl program (the udisks2 package); it isn't installed.".to_string())?;
+    // It may have been opened meanwhile, so the answer comes from the drive list either way.
+    if let Some(p) = drives().into_iter().find(|d| d.dev == dev).and_then(|d| d.mount) {
+        return Ok(p);
+    }
+    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if e.is_empty() { format!("{dev} couldn't be opened") } else { e })
+}
+
 pub fn human(b: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
@@ -868,6 +996,22 @@ pub fn mode_string(m: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_list() {
+        let json = r#"{"blockdevices":[
+            {"path":"/dev/sda","label":null,"size":500,"fstype":null,"mountpoints":[],"rm":false,"hotplug":true,"type":"disk"},
+            {"path":"/dev/sda1","label":"T7","size":"400","fstype":"ext4","mountpoints":["/run/media/u/T7"],"rm":"0","hotplug":"1","type":"part"},
+            {"path":"/dev/sdb1","label":"","size":64,"fstype":"vfat","mountpoints":[null],"rm":true,"hotplug":true,"type":"part"},
+            {"path":"/dev/zram0","label":null,"size":8,"fstype":"swap","mountpoints":["[SWAP]"],"rm":false,"hotplug":false,"type":"disk"},
+            {"path":"/dev/nvme0n1p1","label":"ESP","size":2,"fstype":"vfat","mountpoints":["/boot"],"rm":false,"hotplug":false,"type":"part"},
+            {"path":"/dev/nvme0n1p2","label":"root","size":900,"fstype":"btrfs","mountpoints":["/home","/"],"rm":false,"hotplug":false,"type":"part"},
+            {"path":"/dev/loop0","label":null,"size":1,"fstype":"ext4","mountpoints":["/snap/x"],"rm":false,"hotplug":false,"type":"loop"}]}"#;
+        let d = parse_drives(json);
+        let got: Vec<_> = d.iter().map(|d| (d.name.as_str(), d.mount.as_deref(), d.size, d.removable)).collect();
+        assert_eq!(got, [("T7", Some("/run/media/u/T7"), 400, true), ("sdb1", None, 64, true), ("System", Some("/"), 900, false)]);
+        assert!(parse_drives("not json").is_empty());
+    }
 
     #[test]
     fn pack_and_unpack() {

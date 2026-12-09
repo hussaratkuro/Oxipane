@@ -239,6 +239,10 @@ pub enum Intent {
     DirSize(usize, String),
     /// Delete, after the user said yes: to the trash when true.
     DeleteNow(bool),
+    /// Alt+F1 / Alt+F2: the drives, to show one in the left (0) or right (1) panel.
+    Drives(usize),
+    /// Open a drive that isn't open yet, then show it in that panel.
+    Mount(usize, String),
 }
 
 pub enum Modal {
@@ -255,6 +259,7 @@ pub enum Modal {
     SignIn { cfg: ConnConfig, side: usize, username: String, password: String, error: Option<String> },
     TrustHost { cfg: ConnConfig, side: usize, fingerprint: String },
     Hotlist { sel: usize },
+    Drives { side: usize, sel: usize, drives: Vec<fs::Drive> },
     Search { query: String, fs: Fs, dir: String, side: usize, found: Arc<Mutex<Vec<String>>>, job: Option<Arc<Progress>>, done: bool },
 }
 
@@ -314,6 +319,7 @@ enum Msg {
     Fetched(PathBuf, Fs, String, Option<Launcher>, Res<()>),
     Opened(String, Res<()>),
     TrashListed(Vec<TrashItem>),
+    Mounted(usize, String, Res<String>),
     Uploaded(String, Res<()>),
     Ran(String, Res<String>),
     DirSize(u64, String, String, Res<u64>),
@@ -623,6 +629,10 @@ impl App {
                     *confirm = None;
                 }
             }
+            Msg::Mounted(side, dev, r) => match r {
+                Ok(path) => self.run(Intent::Go { side, fs: Some(Fs::Local), path, select: None }),
+                Err(e) => self.toast(format!("Couldn't open {dev}: {e}"), false),
+            },
             Msg::Opened(name, r) => {
                 if let Err(e) = r {
                     self.toast(format!("Couldn't open {name}: {e}"), false);
@@ -951,7 +961,10 @@ impl App {
             Intent::Connections => self.modal = Some(Modal::Connections { sel: (!self.conns.is_empty()).then_some(0), edit: None, error: None }),
             Intent::Disconnect(k) => {
                 let a = self.panes[k].active;
-                self.run(Intent::CloseTab(k, a));
+                // The shortcut works anywhere: on a local folder there's nothing to hang up.
+                if !self.panes[k].tabs[a].fs.is_local() {
+                    self.run(Intent::CloseTab(k, a));
+                }
             }
             Intent::UnlockVault => {
                 if self.vault.is_none() {
@@ -992,6 +1005,18 @@ impl App {
                 let here = self.tab().dir.clone();
                 let sel = self.hotlist.iter().position(|(_, p)| *p == here).unwrap_or(0);
                 self.modal = Some(Modal::Hotlist { sel });
+            }
+            Intent::Drives(side) => {
+                let drives = fs::drives();
+                let here = &self.panes[side].tab().dir;
+                let on = |m: &str| here == m || m == "/" || here.starts_with(&format!("{m}/"));
+                // The drive this panel is on: the one with the longest matching path.
+                let sel = drives.iter().enumerate().filter_map(|(k, d)| d.mount.as_deref().filter(|m| on(m)).map(|m| (m.len(), k))).max().map_or(0, |(_, k)| k);
+                self.modal = Some(Modal::Drives { side, sel, drives });
+            }
+            Intent::Mount(side, dev) => {
+                self.toast(format!("Opening {dev}…"), true);
+                self.spawn(move || Msg::Mounted(side, dev.clone(), fs::mount(&dev)));
             }
             Intent::HotlistAdd => {
                 let t = self.tab();
@@ -1311,7 +1336,7 @@ impl App {
                 self.connect_cfg(cfg, side, false);
             }
             Modal::TrustHost { cfg, side, .. } => self.connect_cfg(cfg, side, true),
-            Modal::Trash { .. } | Modal::OpenWith { .. } | Modal::Connections { .. } | Modal::Search { .. } | Modal::Hotlist { .. } => {}
+            Modal::Trash { .. } | Modal::OpenWith { .. } | Modal::Connections { .. } | Modal::Search { .. } | Modal::Hotlist { .. } | Modal::Drives { .. } => {}
         }
     }
 
@@ -1384,6 +1409,8 @@ impl App {
             ("Delete for good (Shift+F8)".into(), Intent::DeleteForever),
             ("Trash: restore or delete for good".into(), Intent::Trash),
             ("Find files (Alt+F7)".into(), Intent::Search),
+            ("Drives for the left panel (Alt+F1)".into(), Intent::Drives(0)),
+            ("Drives for the right panel (Alt+F2)".into(), Intent::Drives(1)),
             ("Folder hotlist (Ctrl+D)".into(), Intent::Hotlist),
             ("Add this folder to the hotlist".into(), Intent::HotlistAdd),
             ("Refresh (Ctrl+R)".into(), Intent::Refresh),
@@ -1397,6 +1424,7 @@ impl App {
             ("Previous tab (Ctrl+Shift+Tab)".into(), Intent::SwitchTab(self.side, (self.panes[self.side].active + self.panes[self.side].tabs.len() - 1) % self.panes[self.side].tabs.len())),
             ("Close tab (Ctrl+W)".into(), Intent::CloseTab(self.side, self.panes[self.side].active)),
             ("Remote connections… (Ctrl+N)".into(), Intent::Connections),
+            ("Disconnect from the server (Ctrl+Shift+N)".into(), Intent::Disconnect(self.side)),
             ("Unlock Oxivault".into(), Intent::UnlockVault),
             ("Open terminal here (F9)".into(), Intent::Terminal),
             ("Toggle activity log".into(), Intent::ToggleActivity),
