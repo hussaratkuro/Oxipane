@@ -1,0 +1,27 @@
+# Only the app's own files go to git; everything else in this folder
+# (build output, screenshots, notes) stays local.
+/*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/LICENSE
+!/install-local.sh
+!/oxipane.png
+!/src/
+# No tests, screenshots or pictures other than the app icon.
+tests/
+test/
+shots/
+screenshots/
+snapshots/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.svg
+*.bmp
+!/oxipane.png
+
+# Notes and descriptions stay local.
+*.md
