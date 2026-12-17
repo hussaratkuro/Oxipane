@@ -39,7 +39,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     f.families.insert(FontFamily::Name("medium".into()), chain(sans_medium.or(sans)));
     let mono_defaults = f.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     f.families.insert(FontFamily::Monospace, mono_font.into_iter().chain(icons.clone()).chain(mono_defaults).collect());
-    ctx.set_fonts(f);
+    // The desktop's own fonts go first; these stay as the fallback.
+    crate::sysfont::install(ctx, f);
 }
 
 fn prop(size: f32) -> FontId {

@@ -5,6 +5,7 @@
 mod app;
 mod apps;
 mod fs;
+mod sysfont;
 mod theme;
 mod trash;
 mod vault;
